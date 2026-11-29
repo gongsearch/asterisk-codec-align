@@ -66,6 +66,12 @@ EVS, re-INVITEd to G.722 after bridging, and the bridge switched from `simple_br
 Not yet tested against many real devices; a device that drops the call on a rejected re-INVITE would be a
 problem (RFC 3261/3264 keep the session in that case).
 
+## Test
+
+`tests/align_test.sh` (with `sip_amr_test.py` and `uas.py` from asterisk-amr's `tests/`): a caller offering
+EVS/AMR-WB/G.722/G.711 calls a test UAS that answers G.722 only; it shows both legs' codecs, the transcoding
+paths and the bridge technology (`native_rtp` after the re-INVITE).
+
 ## License
 
 GPL version 2 (it links against Asterisk), see `LICENSE`.
