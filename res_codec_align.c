@@ -1,0 +1,267 @@
+/*
+ * res_codec_align: avoid transcoding in two-party bridges (2026-11-29)
+ *
+ * Asterisk answers an incoming call with the codec list of the caller's offer, before it knows
+ * which codec the called party will use (codec_prefs_outgoing_answer is not implemented in 24).
+ * When both call legs then use different codecs, Asterisk transcodes, although both parties
+ * may share a codec, e.g. a softphone with EVS/AMR-WB/G.722 calling a DECT phone with G.722.
+ *
+ * This module watches bridges: when a bridge holds exactly two PJSIP channels in state Up that
+ * use different audio codecs, it picks the best codec (CODEC_ALIGN_ORDER, best first) that is
+ * allowed on both endpoints, and re-INVITEs the leg(s) that use another codec to only that one
+ * (PJSIP_MEDIA_OFFER + PJSIP_SEND_SESSION_REFRESH). Only legs whose endpoint sets
+ * set_var=CODEC_ALIGN=yes are re-negotiated (internal phones; never trunks). If a re-INVITE
+ * fails (the device does not really support the codec), the next candidate is tried
+ * (at most CODEC_ALIGN_TRIES rounds per bridge).
+ *
+ * Variables (channel or [globals]):
+ *   CODEC_ALIGN=yes            on endpoints that may be re-INVITEd (pjsip.conf set_var)
+ *   CODEC_ALIGN_ORDER=evs,opus,amrwb,g722,...   ranking, best first (default below)
+ *
+ * This program is free software, distributed under the terms of the GNU General Public License
+ * Version 2 (it links against Asterisk).
+ */
+
+/*** MODULEINFO
+	<support_level>extended</support_level>
+ ***/
+
+#include "asterisk.h"
+
+#include "asterisk/astobj2.h"
+#include "asterisk/bridge.h"
+#include "asterisk/channel.h"
+#include "asterisk/format.h"
+#include "asterisk/logger.h"
+#include "asterisk/module.h"
+#include "asterisk/pbx.h"
+#include "asterisk/stasis.h"
+#include "asterisk/stasis_bridges.h"
+#include "asterisk/stasis_message_router.h"
+#include "asterisk/strings.h"
+#include "asterisk/utils.h"
+
+#define DEFAULT_ORDER "evs,opus,amrwb,g722,siren14,g719,siren7,slin16,speex16,alaw,ulaw,g726,gsm,ilbc,g729,amr"
+#define CODEC_ALIGN_TRIES 3
+#define SETTLE_MS 1500 /* time for a re-INVITE to complete before we look again */
+
+static struct stasis_message_router *router;
+
+struct leg {
+	struct ast_channel *chan;
+	char name[AST_CHANNEL_NAME];
+	char codec[32];
+	char allow[512];
+	int eligible;
+};
+
+struct job {
+	char bridge_id[AST_UUID_STR_LEN];
+	char uid[2][AST_MAX_UNIQUEID];
+};
+
+static int in_list(const char *list, const char *codec)
+{
+	char buf[512], *tok, *rest;
+
+	ast_copy_string(buf, list, sizeof(buf));
+	rest = buf;
+	while ((tok = strsep(&rest, "(|,)"))) {
+		if (!strcasecmp(ast_strip(tok), codec)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int leg_get(struct leg *l, const char *uniqueid)
+{
+	char ep[80] = "", expr[128];
+	const char *v;
+	struct ast_format *f;
+
+	memset(l, 0, sizeof(*l));
+	if (!(l->chan = ast_channel_get_by_name(uniqueid))) {
+		return -1;
+	}
+	ast_channel_lock(l->chan);
+	if (strcmp(ast_channel_tech(l->chan)->type, "PJSIP") || ast_channel_state(l->chan) != AST_STATE_UP) {
+		ast_channel_unlock(l->chan);
+		return -1;
+	}
+	ast_copy_string(l->name, ast_channel_name(l->chan), sizeof(l->name));
+	f = ast_channel_rawwriteformat(l->chan);
+	ast_copy_string(l->codec, f ? ast_format_get_codec_name(f) : "", sizeof(l->codec));
+	v = pbx_builtin_getvar_helper(l->chan, "CODEC_ALIGN");
+	l->eligible = v && ast_true(v);
+	ast_channel_unlock(l->chan);
+
+	if (ast_func_read(l->chan, "CHANNEL(endpoint)", ep, sizeof(ep)) || ast_strlen_zero(ep)) {
+		return -1;
+	}
+	snprintf(expr, sizeof(expr), "PJSIP_ENDPOINT(%s,allow)", ep);
+	if (ast_func_read(l->chan, expr, l->allow, sizeof(l->allow))) {
+		return -1;
+	}
+	return 0;
+}
+
+static void leg_put(struct leg *l)
+{
+	l->chan = ast_channel_unref(l->chan);
+}
+
+/* both channels still in the same bridge? */
+static int still_bridged(struct leg *l, const char *bridge_id)
+{
+	struct ast_bridge *b;
+	int res;
+
+	ast_channel_lock(l->chan);
+	b = ast_channel_get_bridge(l->chan);
+	ast_channel_unlock(l->chan);
+	res = b && !strcmp(b->uniqueid, bridge_id);
+	ao2_cleanup(b);
+	return res;
+}
+
+static void *align_thread(void *data)
+{
+	struct job *job = data;
+	char order[512], tried[512] = ",";
+	int round;
+
+	for (round = 0; round < CODEC_ALIGN_TRIES; round++) {
+		struct leg l[2];
+		char *tok, *rest;
+		const char *target = NULL;
+		int i, ok = 1;
+
+		usleep(round ? SETTLE_MS * 1000 : 200 * 1000);
+		for (i = 0; i < 2; i++) {
+			if (leg_get(&l[i], job->uid[i])) {
+				ok = 0;
+			}
+		}
+		if (ok && (!still_bridged(&l[0], job->bridge_id) || !still_bridged(&l[1], job->bridge_id))) {
+			ok = 0;
+		}
+		if (!ok || !strcasecmp(l[0].codec, l[1].codec)) {
+			if (ok) {
+				ast_debug(1, "codec_align: %s and %s both use %s\n", l[0].name, l[1].name, l[0].codec);
+			}
+			for (i = 0; i < 2; i++) {
+				if (l[i].chan) {
+					leg_put(&l[i]);
+				}
+			}
+			break;
+		}
+
+		{
+			const char *o = pbx_builtin_getvar_helper(NULL, "CODEC_ALIGN_ORDER");
+
+			ast_channel_lock(l[0].chan);
+			if (!o) {
+				o = pbx_builtin_getvar_helper(l[0].chan, "CODEC_ALIGN_ORDER");
+			}
+			ast_copy_string(order, o ? o : DEFAULT_ORDER, sizeof(order));
+			ast_channel_unlock(l[0].chan);
+		}
+		/* best codec allowed on both endpoints that every leg can reach (already uses it, or may be re-INVITEd) */
+		rest = order;
+		while ((tok = strsep(&rest, ","))) {
+			char mark[40];
+
+			tok = ast_strip(tok);
+			snprintf(mark, sizeof(mark), ",%s,", tok);
+			if (ast_strlen_zero(tok) || strstr(tried, mark)) {
+				continue;
+			}
+			if (!in_list(l[0].allow, tok) || !in_list(l[1].allow, tok)) {
+				continue;
+			}
+			if ((strcasecmp(l[0].codec, tok) && !l[0].eligible) || (strcasecmp(l[1].codec, tok) && !l[1].eligible)) {
+				continue;
+			}
+			target = tok;
+			break;
+		}
+		if (!target) {
+			ast_verb(3, "codec_align: %s (%s) <-> %s (%s): no common codec reachable, transcoding stays\n",
+				l[0].name, l[0].codec, l[1].name, l[1].codec);
+			leg_put(&l[0]);
+			leg_put(&l[1]);
+			break;
+		}
+		snprintf(tried + strlen(tried), sizeof(tried) - strlen(tried), "%s,", target);
+		for (i = 0; i < 2; i++) {
+			if (strcasecmp(l[i].codec, target)) {
+				ast_verb(3, "codec_align: %s uses %s, %s uses %s -> re-INVITE %s to %s\n",
+					l[i].name, l[i].codec, l[!i].name, l[!i].codec, l[i].name, target);
+				ast_func_write(l[i].chan, "PJSIP_MEDIA_OFFER(audio)", target);
+				ast_func_write(l[i].chan, "PJSIP_SEND_SESSION_REFRESH()", "invite");
+			}
+		}
+		leg_put(&l[0]);
+		leg_put(&l[1]);
+	}
+	ast_free(job);
+	return NULL;
+}
+
+static void bridge_enter_cb(void *data, struct stasis_subscription *sub, struct stasis_message *message)
+{
+	struct ast_bridge_blob *blob = stasis_message_data(message);
+	struct ao2_iterator it;
+	char *uid;
+	struct job *job;
+	pthread_t th;
+	int n = 0;
+
+	if (!blob || !blob->bridge || blob->bridge->num_channels != 2 || !blob->bridge->channels) {
+		return;
+	}
+	if (!(job = ast_calloc(1, sizeof(*job)))) {
+		return;
+	}
+	ast_copy_string(job->bridge_id, blob->bridge->uniqueid, sizeof(job->bridge_id));
+	it = ao2_iterator_init(blob->bridge->channels, 0);
+	while ((uid = ao2_iterator_next(&it))) {
+		if (n < 2) {
+			ast_copy_string(job->uid[n], uid, sizeof(job->uid[n]));
+		}
+		n++;
+		ao2_ref(uid, -1);
+	}
+	ao2_iterator_destroy(&it);
+	if (n != 2 || ast_pthread_create_detached(&th, NULL, align_thread, job)) {
+		ast_free(job);
+	}
+}
+
+static int unload_module(void)
+{
+	stasis_message_router_unsubscribe_and_join(router);
+	router = NULL;
+	return 0;
+}
+
+static int load_module(void)
+{
+	router = stasis_message_router_create(ast_bridge_topic_all());
+	if (!router) {
+		return AST_MODULE_LOAD_DECLINE;
+	}
+	if (stasis_message_router_add(router, ast_channel_entered_bridge_type(), bridge_enter_cb, NULL)) {
+		unload_module();
+		return AST_MODULE_LOAD_DECLINE;
+	}
+	return AST_MODULE_LOAD_SUCCESS;
+}
+
+AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_DEFAULT, "Codec alignment in two-party bridges (re-INVITE to avoid transcoding)",
+	.support_level = AST_MODULE_SUPPORT_EXTENDED,
+	.load = load_module,
+	.unload = unload_module,
+);
