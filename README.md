@@ -86,6 +86,18 @@ Disable with `CODEC_ALIGN_DTXFILL=no` (channel variable, e.g. `set_var` on the e
 code their SID frames almost silent (noise suppression; the 3GPP reference decoder gives about -95 dBFS) –
 then the pauses stay quiet, but the stream is continuous.
 
+### Call quality samples (QOS_RTCP)
+
+Every 2 s the module stores the RTCP statistics of every PJSIP channel in its channel variable `QOS_RTCP` (the format of
+`CHANNEL(rtcp,all)`: lost packets ours/reported by the peer `lp`/`rlp`, jitter, `rtt`, media experience score
+`rxmes`/`txmes`). A hangup handler can log the last sample of a call: read at hangup, the media session is often gone
+already (after the peer's BYE), while channel variables live until the channel is destroyed. Example:
+
+	exten => s,1,Set(CHANNEL(hangup_handler_push)=log-qos,s,1)
+	[log-qos]
+	exten => s,1,Set(ODBC_QOS(${UNIQUEID})=${CHANNEL(name)},${QOS_RTCP})
+	 same => n,Return()
+
 ### DTMF: needed for a native RTP bridge
 
 Once both legs share a codec, Asterisk can switch the bridge to `native_rtp`, but only if both legs send DTMF

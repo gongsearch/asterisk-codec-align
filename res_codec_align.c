@@ -570,8 +570,75 @@ static void bridge_enter_cb(void *data, struct stasis_subscription *sub, struct 
 	}
 }
 
+/*
+ * 2026-11-30: call quality sampler. Every QOS_SAMPLE_MS, the RTCP statistics of every PJSIP channel (lost packets
+ * ours/reported by the peer, jitter, RTT, media experience score) go into its channel variable QOS_RTCP. A hangup
+ * handler (log-qos in the dialplan) writes the last sample into the call list: read at hangup, the media session
+ * is often gone already (the peer's BYE), while channel variables live until the channel is destroyed.
+ */
+#define QOS_SAMPLE_MS 2000
+
+static pthread_t qos_thread_id = AST_PTHREADT_NULL;
+AST_MUTEX_DEFINE_STATIC(qos_lock);
+static ast_cond_t qos_cond;
+static int qos_stop;
+
+static void qos_sample(struct ast_channel *chan)
+{
+	struct ast_rtp_glue *glue;
+	struct ast_rtp_instance *rtp = NULL;
+	char buf[512];
+
+	ast_channel_lock(chan);
+	if (!strcmp(ast_channel_tech(chan)->type, "PJSIP") && ast_channel_state(chan) == AST_STATE_UP
+		&& (glue = ast_rtp_instance_get_glue("PJSIP"))) {
+		glue->get_rtp_info(chan, &rtp);
+		if (rtp && ast_rtp_instance_get_quality(rtp, AST_RTP_INSTANCE_STAT_FIELD_QUALITY, buf, sizeof(buf))) {
+			pbx_builtin_setvar_helper(chan, "QOS_RTCP", buf);
+		}
+	}
+	ast_channel_unlock(chan);
+	ao2_cleanup(rtp);
+}
+
+static void *qos_thread(void *data)
+{
+	ast_mutex_lock(&qos_lock);
+	while (!qos_stop) {
+		struct timeval tv = ast_tvadd(ast_tvnow(), ast_samp2tv(QOS_SAMPLE_MS, 1000));
+		struct timespec ts = { .tv_sec = tv.tv_sec, .tv_nsec = tv.tv_usec * 1000 };
+		struct ast_channel_iterator *it;
+		struct ast_channel *chan;
+
+		ast_cond_timedwait(&qos_cond, &qos_lock, &ts);
+		if (qos_stop) {
+			break;
+		}
+		ast_mutex_unlock(&qos_lock);
+		if ((it = ast_channel_iterator_all_new())) {
+			while ((chan = ast_channel_iterator_next(it))) {
+				qos_sample(chan);
+				ast_channel_unref(chan);
+			}
+			ast_channel_iterator_destroy(it);
+		}
+		ast_mutex_lock(&qos_lock);
+	}
+	ast_mutex_unlock(&qos_lock);
+	return NULL;
+}
+
 static int unload_module(void)
 {
+	if (qos_thread_id != AST_PTHREADT_NULL) {
+		ast_mutex_lock(&qos_lock);
+		qos_stop = 1;
+		ast_cond_signal(&qos_cond);
+		ast_mutex_unlock(&qos_lock);
+		pthread_join(qos_thread_id, NULL);
+		qos_thread_id = AST_PTHREADT_NULL;
+		ast_cond_destroy(&qos_cond);
+	}
 	stasis_message_router_unsubscribe_and_join(router);
 	router = NULL;
 	return 0;
@@ -586,6 +653,13 @@ static int load_module(void)
 	if (stasis_message_router_add(router, ast_channel_entered_bridge_type(), bridge_enter_cb, NULL)) {
 		unload_module();
 		return AST_MODULE_LOAD_DECLINE;
+	}
+	qos_stop = 0;
+	ast_cond_init(&qos_cond, NULL);
+	if (ast_pthread_create_background(&qos_thread_id, NULL, qos_thread, NULL)) {
+		ast_log(LOG_WARNING, "codec_align: no thread for the call quality samples (QOS_RTCP)\n");
+		qos_thread_id = AST_PTHREADT_NULL;
+		ast_cond_destroy(&qos_cond);
 	}
 	return AST_MODULE_LOAD_SUCCESS;
 }
