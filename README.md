@@ -20,7 +20,10 @@ When a bridge holds exactly two PJSIP channels in state Up that use different au
 
 1. takes the codecs allowed on both endpoints (`PJSIP_ENDPOINT(<endpoint>,allow)`),
 2. picks the best of them according to `CODEC_ALIGN_ORDER` that every leg either already uses or may be
-   re-negotiated to,
+   re-negotiated to – a leg is only re-INVITEd to a codec its device listed in its own SDP (offer or answer;
+   read from the send payload types of its RTP instance). A softphone set to Opus only answered a re-INVITE
+   to G.722 with an SDP without codecs, and the call had no audio afterwards. For an outgoing leg, Asterisk's
+   own offer also leaves payload types there, so the check is less strict; such a device rejects cleanly (488),
 3. sends a re-INVITE with only that codec to the leg(s) that use another one
    (`PJSIP_MEDIA_OFFER(audio)` + `PJSIP_SEND_SESSION_REFRESH()`).
 
@@ -64,14 +67,15 @@ Optional ranking, best first (`[globals]` in `extensions.conf`, or a channel var
 That is also the default. The ranking is both the preference and the quality scale used by the
 floor above.
 
-### Comfort noise while transcoding (EVS/AMR DTX)
+### Comfort noise while transcoding (EVS/AMR/Opus DTX)
 
 Mobiles send EVS/AMR-WB with DTX: during speech pauses only a SID frame every 160-240 ms. A translator produces
 output only for input, so a G.722/G.711 leg got 20 ms of comfort noise and then ~220 ms of nothing (measured:
 583 packets in 45 s instead of 2250). When transcoding stays, the module therefore switches on a fixed 60 ms
-jitter buffer (`JITTERBUFFER(fixed)=60`) on the leg with DTX (EVS, AMR-WB, AMR): every missing 20 ms slot becomes
+jitter buffer (`JITTERBUFFER(fixed)=60`) on the leg with DTX (EVS, AMR-WB, AMR, Opus): every missing 20 ms slot becomes
 an interpolated frame, and the EVS/AMR decoders of asterisk-evs/asterisk-amr generate comfort noise (or
-conceal a loss) from their CNG state. Result: one packet every 20 ms on the other leg. The adaptive jitter buffer
+conceal a loss) from their CNG state; for Opus the decoder of [asterisk-opus](https://github.com/gongsearch/asterisk-opus)
+(branch `asterisk-24`). Result: one packet every 20 ms on the other leg. The adaptive jitter buffer
 does not work here: it stops interpolating after 10 frames (`max_contig_interp`, hard-coded in `abstract_jb.c`).
 
 Not used when both legs share a codec (it would prevent the native RTP bridge). Costs 60 ms delay on these

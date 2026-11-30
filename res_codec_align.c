@@ -35,9 +35,11 @@
 #include "asterisk/bridge.h"
 #include "asterisk/channel.h"
 #include "asterisk/format.h"
+#include "asterisk/format_cache.h"
 #include "asterisk/logger.h"
 #include "asterisk/module.h"
 #include "asterisk/pbx.h"
+#include "asterisk/rtp_engine.h"
 #include "asterisk/stasis.h"
 #include "asterisk/stasis_bridges.h"
 #include "asterisk/stasis_message_router.h"
@@ -133,6 +135,29 @@ static int leg_get(struct leg *l, const char *uniqueid)
 	return 0;
 }
 
+/*
+ * Did the phone list this codec in its SDP? res_pjsip_sdp_rtp copies every codec of the remote SDP into
+ * the payload mappings of the RTP instance (not only the joint ones), so a send (tx) payload type exists
+ * exactly for those. 1 = yes, 0 = no, and 1 if it cannot be determined (no RTP instance, unknown codec).
+ */
+static int peer_has(struct ast_channel *chan, const char *codec)
+{
+	struct ast_rtp_glue *glue = ast_rtp_instance_get_glue("PJSIP");
+	struct ast_rtp_instance *rtp = NULL;
+	struct ast_format *f = ast_format_cache_get(codec);
+	int res = 1;
+
+	if (glue && f) {
+		glue->get_rtp_info(chan, &rtp);
+		if (rtp) {
+			res = ast_rtp_codecs_payload_code_tx(ast_rtp_instance_get_codecs(rtp), 1, f, 0) >= 0;
+			ao2_ref(rtp, -1);
+		}
+	}
+	ao2_cleanup(f);
+	return res;
+}
+
 static void leg_put(struct leg *l)
 {
 	l->chan = ast_channel_unref(l->chan);
@@ -225,7 +250,7 @@ static void legs_fix_paths(struct leg *l)
 }
 
 /*
- * Comfort noise while transcoding (2026-11-30): a leg sending EVS/AMR-WB/AMR with DTX sends only a SID frame
+ * Comfort noise while transcoding (2026-11-30): a leg sending EVS/AMR-WB/AMR (or Opus) with DTX sends only a SID frame
  * every 160-240 ms during speech pauses. A translator produces output only for input, so the other (e.g.
  * G.722) leg got 20 ms of comfort noise followed by ~220 ms of nothing - the background "pumps". With a
  * jitter buffer on the DTX leg, every missing 20 ms slot becomes an interpolated (empty) frame, and the
@@ -238,7 +263,8 @@ static void legs_fix_paths(struct leg *l)
 #define DTXFILL_JB_MS "60"
 static int dtx_codec(const char *codec)
 {
-	return !strcasecmp(codec, "evs") || !strcasecmp(codec, "amrwb") || !strcasecmp(codec, "amr");
+	return !strcasecmp(codec, "evs") || !strcasecmp(codec, "amrwb") || !strcasecmp(codec, "amr")
+		|| !strcasecmp(codec, "opus");
 }
 
 static void legs_dtx_fill(struct leg *l)
@@ -384,6 +410,15 @@ static void *align_thread(void *data)
 				continue;
 			}
 			if ((strcasecmp(l[0].codec, tok) && !l[0].eligible) || (strcasecmp(l[1].codec, tok) && !l[1].eligible)) {
+				continue;
+			}
+			/*
+			 * A leg is re-INVITEd only to a codec the phone put into its own SDP (offer or answer): KSipPhone
+			 * set to Opus only answered a re-INVITE to G.722 with an SDP without codecs, and the call had no
+			 * audio afterwards.
+			 */
+			if ((strcasecmp(l[0].codec, tok) && !peer_has(l[0].chan, tok))
+				|| (strcasecmp(l[1].codec, tok) && !peer_has(l[1].chan, tok))) {
 				continue;
 			}
 			target = tok;
