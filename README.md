@@ -64,6 +64,23 @@ Optional ranking, best first (`[globals]` in `extensions.conf`, or a channel var
 That is also the default. The ranking is both the preference and the quality scale used by the
 floor above.
 
+### DTMF: needed for a native RTP bridge
+
+Once both legs share a codec, Asterisk can switch the bridge to `native_rtp`, but only if both legs send DTMF
+the same way. With a phone on SIP INFO and a trunk on RFC 4733 (RTP events), native RTP is refused ("local
+bridge or DTMF is not compatible"); the call stays a `simple_bridge`. That is fine for audio quality – after
+the alignment the module removes all translation, frames are passed through unchanged – but costs a little
+CPU and latency. For native bridges to trunks:
+
+- Phones: send DTMF as **RFC 2833/4733 only**. Turn SIP INFO DTMF **off**: some phones (seen on a Snom M700)
+  send both when both are enabled, and Asterisk accepts SIP INFO whatever `dtmf_mode` says, so every digit
+  arrives twice (IVR and voicemail menus jump). The phone's SDP must contain `telephone-event`.
+- Endpoints: `dtmf_mode = rfc4733`, or `auto_info` (RFC 4733 when `telephone-event` is negotiated, else SIP
+  INFO).
+
+Check with the `dtmf` log level (`logger add channel /tmp/dtmf.log dtmf,notice`): each key must appear once
+(`DTMF end '1' received ...`), and no SIP INFO requests in `pjsip set logger`.
+
 ## Build
 
 The module needs no changes to Asterisk. Copy it into the Asterisk 18+ source tree and build:
@@ -81,8 +98,11 @@ With `autoload=no`, add `load => res_codec_align.so` to `modules.conf`.
 Asterisk 24.0.0: a caller offering EVS/AMR-WB/G.722/G.711 calling a G.722-only callee was answered with
 EVS, re-INVITEd to G.722 after bridging, and the bridge switched from `simple_bridge` (transcoding) to
 `native_rtp`. Re-INVITE rejections (488) lead to the next candidate.
-Not yet tested against many real devices; a device that drops the call on a rejected re-INVITE would be a
-problem (RFC 3261/3264 keep the session in that case).
+Real devices (Asterisk 24.0.0): a Snom M700 DECT base (G.722) calling mobiles through a German SIP trunk that
+answers EVS: the trunk leg was re-INVITEd to G.722 within a second, no translation left, `native_rtp` after
+both sides used RFC 2833 DTMF. A baresip softphone (EVS/AMR-WB/Opus/G.722) calling the DECT phones: re-INVITEd
+to G.722. Not yet tested against many devices; a device that drops the call on a rejected re-INVITE would be
+a problem (RFC 3261/3264 keep the session in that case).
 
 ## Log messages
 
