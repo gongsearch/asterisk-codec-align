@@ -28,8 +28,9 @@ When a bridge holds exactly two PJSIP channels in state Up that use different au
    (`PJSIP_MEDIA_OFFER(audio)` + `PJSIP_SEND_SESSION_REFRESH()`).
 
 If a re-INVITE is rejected (the device does not really support the codec), the call continues unchanged,
-and the next candidate is tried (at most three rounds per bridge). The module waits up to 8 s per round for
-the re-INVITE to complete – through a mobile network, the answer can take a few seconds. When both legs use
+and the next candidate is tried (at most three rounds per bridge). A round ends when the codecs match or when the
+re-INVITE got its final response (read from the session's INVITE transaction, so a rejection costs milliseconds,
+not the whole round), at the latest after 8 s – through a mobile network, the answer can take a few seconds. When both legs use
 the same codec, the bridge typically becomes a native RTP bridge.
 
 ### Translation paths after the re-INVITE

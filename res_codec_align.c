@@ -26,6 +26,9 @@
  */
 
 /*** MODULEINFO
+	<depend>pjproject</depend>
+	<depend>res_pjsip</depend>
+	<depend>res_pjsip_session</depend>
 	<support_level>extended</support_level>
  ***/
 
@@ -39,6 +42,8 @@
 #include "asterisk/logger.h"
 #include "asterisk/module.h"
 #include "asterisk/pbx.h"
+#include "asterisk/res_pjsip.h"
+#include "asterisk/res_pjsip_session.h"
 #include "asterisk/rtp_engine.h"
 #include "asterisk/stasis.h"
 #include "asterisk/stasis_bridges.h"
@@ -294,15 +299,48 @@ static void legs_dtx_fill(struct leg *l)
 	}
 }
 
-/* wait until both legs use the same codec, a leg is gone, or SETTLE_MS passed */
+static int invite_pending_task(void *data)
+{
+	struct ast_sip_session *session = data;
+
+	/* no final response yet (after one, the transaction lingers in Completed for the ACK retransmissions) */
+	return session->inv_session && session->inv_session->invite_tsx
+		&& session->inv_session->invite_tsx->state < PJSIP_TSX_STATE_COMPLETED ? 1 : 0;
+}
+
+/* is an INVITE transaction (our re-INVITE) of this PJSIP channel still running? Read in its serializer. */
+static int invite_pending(struct ast_channel *chan)
+{
+	struct ast_sip_channel_pvt *cp;
+	struct ast_sip_session *session = NULL;
+	int res = 0;
+
+	ast_channel_lock(chan);
+	if (!strcmp(ast_channel_tech(chan)->type, "PJSIP") && (cp = ast_channel_tech_pvt(chan)) && cp->session) {
+		session = ao2_bump(cp->session);
+	}
+	ast_channel_unlock(chan);
+	if (session) {
+		res = ast_sip_push_task_wait_servant(session->serializer, invite_pending_task, session) > 0;
+		ao2_ref(session, -1);
+	}
+	return res;
+}
+
+/*
+ * wait until both legs use the same codec, a leg is gone, the re-INVITE transactions are over (a
+ * rejection, 488, then takes milliseconds, not SETTLE_MS: earlier the module only noticed success, so a
+ * declining device cost 8 s per round, during which e.g. no DTX jitter buffer was set), or SETTLE_MS
+ * passed. A local rejection can be over before the first poll: no transaction seen within 1 s = over.
+ */
 static void settle(struct job *job)
 {
-	int t;
+	int t, seen = 0, over = 0;
 
 	for (t = 0; t < SETTLE_MS; t += POLL_MS) {
 		struct ast_channel *c[2];
 		char codec[2][32] = { "", "" };
-		int i, gone = 0;
+		int i, gone = 0, pending = 0;
 
 		usleep(POLL_MS * 1000);
 		for (i = 0; i < 2; i++) {
@@ -315,11 +353,18 @@ static void settle(struct job *job)
 				ast_copy_string(codec[i], ast_format_get_codec_name(ast_channel_rawwriteformat(c[i])), sizeof(codec[i]));
 			}
 			ast_channel_unlock(c[i]);
+			pending |= invite_pending(c[i]);
 			ast_channel_unref(c[i]);
 		}
 		if (gone || !strcasecmp(codec[0], codec[1])) {
 			return;
 		}
+		seen |= pending;
+		if (over) {
+			ast_debug(1, "codec_align: re-INVITE over after %d ms, codecs still differ\n", t + POLL_MS);
+			return; /* one more poll after the transaction for the codec change to land */
+		}
+		over = !pending && (seen || t + POLL_MS >= 1000);
 	}
 }
 
@@ -504,4 +549,5 @@ AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_DEFAULT, "Codec alignment in two-p
 	.support_level = AST_MODULE_SUPPORT_EXTENDED,
 	.load = load_module,
 	.unload = unload_module,
+	.requires = "res_pjsip,res_pjsip_session",
 );
