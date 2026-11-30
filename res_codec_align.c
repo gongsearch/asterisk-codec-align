@@ -42,6 +42,7 @@
 #include "asterisk/stasis_bridges.h"
 #include "asterisk/stasis_message_router.h"
 #include "asterisk/strings.h"
+#include "asterisk/translate.h"
 #include "asterisk/utils.h"
 
 #define DEFAULT_ORDER "evs,opus,amrwb,g722,siren14,g719,siren7,slin16,speex16,alaw,ulaw,g726,gsm,ilbc,g729,amr"
@@ -151,6 +152,78 @@ static int still_bridged(struct leg *l, const char *bridge_id)
 	return res;
 }
 
+/* a translation path is in use: read/write format differs from the raw (wire) format, or a translator
+ * is still attached although they are equal (left over by a re-negotiation, still applied by ast_read/ast_write) */
+static int leg_translates(struct ast_channel *c)
+{
+	int res;
+
+	ast_channel_lock(c);
+	res = ast_format_cmp(ast_channel_readformat(c), ast_channel_rawreadformat(c)) == AST_FORMAT_CMP_NOT_EQUAL
+		|| ast_format_cmp(ast_channel_writeformat(c), ast_channel_rawwriteformat(c)) == AST_FORMAT_CMP_NOT_EQUAL
+		|| ast_channel_readtrans(c) || ast_channel_writetrans(c);
+	ast_channel_unlock(c);
+	return res;
+}
+
+/*
+ * ast_set_read_format()/ast_set_write_format() return early when format and raw format already match and
+ * keep such a stale translator: G.722 frames would still be turned into EVS. Free it under the channel lock
+ * (ast_read/ast_write hold it too).
+ */
+static void leg_drop_stale_trans(struct ast_channel *c)
+{
+	ast_channel_lock(c);
+	if (ast_channel_readtrans(c)
+		&& ast_format_cmp(ast_channel_readformat(c), ast_channel_rawreadformat(c)) == AST_FORMAT_CMP_EQUAL) {
+		ast_translator_free_path(ast_channel_readtrans(c));
+		ast_channel_readtrans_set(c, NULL);
+		ast_debug(1, "codec_align: %s: dropped stale read translator\n", ast_channel_name(c));
+	}
+	if (ast_channel_writetrans(c)
+		&& ast_format_cmp(ast_channel_writeformat(c), ast_channel_rawwriteformat(c)) == AST_FORMAT_CMP_EQUAL) {
+		ast_translator_free_path(ast_channel_writetrans(c));
+		ast_channel_writetrans_set(c, NULL);
+		ast_debug(1, "codec_align: %s: dropped stale write translator\n", ast_channel_name(c));
+	}
+	ast_channel_unlock(c);
+}
+
+/*
+ * After a re-INVITE chan_pjsip/res_pjsip_sdp_rtp keep the channel's old read/write format and build a
+ * path from the new wire codec to it, and the bridge never redoes its format setup (ASTERISK-22366): a
+ * simple_bridge goes on transcoding G.722 -> EVS -> G.722. Those updates can arrive after we saw the new
+ * codec (SDP answer and first RTP frame race), so for PATHS_MS we redo what bridge_simple does at start
+ * (ast_channel_make_compatible) whenever a leg still translates, and let the bridge re-evaluate its
+ * technology (native_rtp).
+ */
+#define PATHS_MS 3000
+static void legs_fix_paths(struct leg *l)
+{
+	int t, fixes = 0;
+
+	for (t = 0; t <= PATHS_MS; t += POLL_MS) {
+		if (leg_translates(l[0].chan) || leg_translates(l[1].chan)) {
+			if (ast_channel_make_compatible(l[0].chan, l[1].chan)) {
+				ast_log(LOG_WARNING, "codec_align: %s <-> %s: could not reset the translation paths\n",
+					l[0].name, l[1].name);
+				return;
+			}
+			leg_drop_stale_trans(l[0].chan);
+			leg_drop_stale_trans(l[1].chan);
+			ast_channel_set_unbridged(l[0].chan, 1);
+			ast_channel_set_unbridged(l[1].chan, 1);
+			fixes++;
+		}
+		usleep(POLL_MS * 1000);
+	}
+	if (leg_translates(l[0].chan) || leg_translates(l[1].chan)) {
+		ast_log(LOG_NOTICE, "codec_align: %s <-> %s: a translation path is still in use\n", l[0].name, l[1].name);
+	} else {
+		ast_debug(1, "codec_align: %s <-> %s: translation paths removed (%d resets)\n", l[0].name, l[1].name, fixes);
+	}
+}
+
 /* wait until both legs use the same codec, a leg is gone, or SETTLE_MS passed */
 static void settle(struct job *job)
 {
@@ -209,6 +282,7 @@ static void *align_thread(void *data)
 			if (ok && *last) {
 				ast_log(LOG_NOTICE, "codec_align: %s and %s now both use %s (re-INVITE accepted)\n",
 					l[0].name, l[1].name, l[0].codec);
+				legs_fix_paths(l);
 			} else if (ok) {
 				ast_debug(1, "codec_align: %s and %s both use %s\n", l[0].name, l[1].name, l[0].codec);
 			}

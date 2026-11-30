@@ -29,6 +29,15 @@ and the next candidate is tried (at most three rounds per bridge). The module wa
 the re-INVITE to complete – through a mobile network, the answer can take a few seconds. When both legs use
 the same codec, the bridge typically becomes a native RTP bridge.
 
+### Translation paths after the re-INVITE
+
+After a re-INVITE, chan_pjsip keeps the channel's old read/write format and builds a path from the new wire
+codec to it, and the bridge never redoes its format setup (ASTERISK-22366). A `simple_bridge` (no native RTP
+bridge, e.g. because the DTMF modes differ, as with a trunk) would then keep transcoding G.722 -> EVS ->
+G.722 although both legs use G.722. Worse, `ast_set_read_format()` keeps a stale translator when format and
+wire format already match. So for 3 s after the codecs agree, the module redoes the bridge's format setup
+(`ast_channel_make_compatible()`), drops stale translators and lets the bridge re-evaluate its technology.
+
 ### Speech quality first
 
 Avoiding transcoding is never worth worse audio. A transcoded call sounds like the worse of its two codecs,
@@ -94,6 +103,8 @@ EVS/AMR-WB/G.722/G.711 calls a test UAS that answers G.722 only; it shows both l
 paths and the bridge technology (`native_rtp` after the re-INVITE).
 `AMR_TEST_CALLEE_OFFER=g722 align_test.sh evspcma g722` checks the quality floor: the caller offers EVS and G.711 but no G.722, so it
 must stay EVS <-> G.722 (transcoding) instead of both legs going to G.711.
+`AMR_TEST_DIAL_OPTS` adds Dial options. Check `core show channel` after the re-INVITE: neither leg may
+show a `ReadTranscode`/`WriteTranscode` path.
 
 ## License
 
