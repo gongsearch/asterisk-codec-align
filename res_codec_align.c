@@ -308,6 +308,46 @@ static int invite_pending_task(void *data)
 		&& session->inv_session->invite_tsx->state < PJSIP_TSX_STATE_COMPLETED ? 1 : 0;
 }
 
+static int invite_confirmed_task(void *data)
+{
+	struct ast_sip_session *session = data;
+
+	return session->inv_session && session->inv_session->state == PJSIP_INV_STATE_CONFIRMED ? 1 : 0;
+}
+
+/*
+ * Wait (at most CONFIRM_MS) until the call is confirmed: on an incoming call we answered, the peer's ACK
+ * for our 200 OK can take a while (o2: 1.6 s), and before it a re-INVITE is not allowed (RFC 3261 14.1) -
+ * pjsip refused it, the request was lost and the round counted as rejected.
+ */
+#define CONFIRM_MS 5000
+static int wait_confirmed(struct ast_channel *chan)
+{
+	struct ast_sip_channel_pvt *cp;
+	struct ast_sip_session *session = NULL;
+	int t, res = 0;
+
+	ast_channel_lock(chan);
+	if (!strcmp(ast_channel_tech(chan)->type, "PJSIP") && (cp = ast_channel_tech_pvt(chan)) && cp->session) {
+		session = ao2_bump(cp->session);
+	}
+	ast_channel_unlock(chan);
+	if (!session) {
+		return 0;
+	}
+	for (t = 0; t < CONFIRM_MS; t += POLL_MS) {
+		if ((res = ast_sip_push_task_wait_servant(session->serializer, invite_confirmed_task, session) > 0)) {
+			break;
+		}
+		usleep(POLL_MS * 1000);
+	}
+	if (t) {
+		ast_debug(1, "codec_align: %s confirmed after %d ms\n", ast_channel_name(chan), t);
+	}
+	ao2_ref(session, -1);
+	return res;
+}
+
 /* is an INVITE transaction (our re-INVITE) of this PJSIP channel still running? Read in its serializer. */
 static int invite_pending(struct ast_channel *chan)
 {
@@ -484,6 +524,11 @@ static void *align_thread(void *data)
 			if (strcasecmp(l[i].codec, target)) {
 				ast_log(LOG_NOTICE, "codec_align: %s uses %s, %s uses %s -> re-INVITE %s to %s\n",
 					l[i].name, l[i].codec, l[!i].name, l[!i].codec, l[i].name, target);
+				if (!wait_confirmed(l[i].chan)) {
+					ast_log(LOG_NOTICE, "codec_align: %s: call not confirmed (no ACK) within %d ms, no re-INVITE\n",
+						l[i].name, CONFIRM_MS);
+					continue;
+				}
 				ast_func_write(l[i].chan, "PJSIP_MEDIA_OFFER(audio)", target);
 				ast_func_write(l[i].chan, "PJSIP_SEND_SESSION_REFRESH()", "invite");
 			}
