@@ -25,15 +25,23 @@ When a bridge holds exactly two PJSIP channels in state Up that use different au
    (`PJSIP_MEDIA_OFFER(audio)` + `PJSIP_SEND_SESSION_REFRESH()`).
 
 If a re-INVITE is rejected (the device does not really support the codec), the call continues unchanged,
-and the next candidate is tried after 1.5 s (at most three rounds per bridge). When both legs use the same
-codec, the bridge typically becomes a native RTP bridge.
+and the next candidate is tried (at most three rounds per bridge). The module waits up to 8 s per round for
+the re-INVITE to complete – through a mobile network, the answer can take a few seconds. When both legs use
+the same codec, the bridge typically becomes a native RTP bridge.
 
-Only legs whose endpoint sets `CODEC_ALIGN=yes` are re-INVITEd. Leave it off for trunks: their codec was
-chosen by the provider, and some providers do not like re-INVITEs.
+### Speech quality first
+
+Avoiding transcoding is never worth worse audio. A transcoded call sounds like the worse of its two codecs,
+so only codecs ranked at least as high as that one (in `CODEC_ALIGN_ORDER`) are candidates. EVS <-> G.722
+can become EVS, AMR-WB or G.722, but never G.711: if the leg rejects G.722, the call keeps transcoding
+EVS <-> G.722 instead of falling back to narrowband. A codec missing from the ranking counts as worst.
+
+Only legs whose endpoint sets `CODEC_ALIGN=yes` are re-INVITEd. Leave it off for trunks unless you know the
+provider handles re-INVITEs with a codec change (some do not).
 
 ## Configuration
 
-`pjsip.conf`, on the endpoints of your phones (not on trunks):
+`pjsip.conf`, on the endpoints of your phones (and trunks that accept codec re-negotiation):
 
 	[1000]
 	type = endpoint
@@ -44,7 +52,8 @@ Optional ranking, best first (`[globals]` in `extensions.conf`, or a channel var
 
 	CODEC_ALIGN_ORDER = evs,opus,amrwb,g722,siren14,g719,siren7,slin16,speex16,alaw,ulaw,g726,gsm,ilbc,g729,amr
 
-That is also the default. Log lines appear at verbosity 3 (`codec_align: ... -> re-INVITE ... to g722`).
+That is also the default. The ranking is both the preference and the quality scale used by the
+floor above.
 
 ## Build
 
@@ -74,7 +83,8 @@ Every decision and its outcome is logged as NOTICE (e.g. the `messages` log chan
 	codec_align: PJSIP/8900-00000003 and PJSIP/1000-00000004 now both use g722 (re-INVITE accepted)
 
 Other outcomes: `re-INVITE to <codec> not accepted` (the next candidate is tried), `giving up after 3
-re-INVITE rounds, transcoding stays`, and `no common codec reachable, transcoding stays`. Calls where both
+re-INVITE rounds, transcoding stays`, and `no common codec at least as good as <codec> reachable,
+transcoding stays`. Calls where both
 legs already use the same codec are logged at debug level 1 only.
 
 ## Test
@@ -82,6 +92,8 @@ legs already use the same codec are logged at debug level 1 only.
 `tests/align_test.sh` (with `sip_amr_test.py` and `uas.py` from asterisk-amr's `tests/`): a caller offering
 EVS/AMR-WB/G.722/G.711 calls a test UAS that answers G.722 only; it shows both legs' codecs, the transcoding
 paths and the bridge technology (`native_rtp` after the re-INVITE).
+`AMR_TEST_CALLEE_OFFER=g722 align_test.sh evspcma g722` checks the quality floor: the caller offers EVS and G.711 but no G.722, so it
+must stay EVS <-> G.722 (transcoding) instead of both legs going to G.711.
 
 ## License
 

@@ -10,9 +10,12 @@
  * use different audio codecs, it picks the best codec (CODEC_ALIGN_ORDER, best first) that is
  * allowed on both endpoints, and re-INVITEs the leg(s) that use another codec to only that one
  * (PJSIP_MEDIA_OFFER + PJSIP_SEND_SESSION_REFRESH). Only legs whose endpoint sets
- * set_var=CODEC_ALIGN=yes are re-negotiated (internal phones; never trunks). If a re-INVITE
- * fails (the device does not really support the codec), the next candidate is tried
- * (at most CODEC_ALIGN_TRIES rounds per bridge).
+ * set_var=CODEC_ALIGN=yes are re-negotiated. If a re-INVITE fails (the device does not really
+ * support the codec), the next candidate is tried (at most CODEC_ALIGN_TRIES rounds per bridge).
+ *
+ * Speech quality comes first: a transcoded call sounds like the worse of its two codecs, so only
+ * codecs ranked at least as high as that one are candidates. EVS <-> G.722 may become G.722 (or
+ * better), never G.711; if no such codec is reachable, the call keeps transcoding.
  *
  * Variables (channel or [globals]):
  *   CODEC_ALIGN=yes            on endpoints that may be re-INVITEd (pjsip.conf set_var)
@@ -43,7 +46,9 @@
 
 #define DEFAULT_ORDER "evs,opus,amrwb,g722,siren14,g719,siren7,slin16,speex16,alaw,ulaw,g726,gsm,ilbc,g729,amr"
 #define CODEC_ALIGN_TRIES 3
-#define SETTLE_MS 1500 /* time for a re-INVITE to complete before we look again */
+#define SETTLE_MS 8000 /* max. time for a re-INVITE to complete (mobile networks can take seconds) */
+#define POLL_MS 250
+#define RANK_NONE 1000 /* codec not in the ranking: worst */
 
 static struct stasis_message_router *router;
 
@@ -72,6 +77,27 @@ static int in_list(const char *list, const char *codec)
 		}
 	}
 	return 0;
+}
+
+/* position in the ranking (0 = best) */
+static int rank_of(const char *order, const char *codec)
+{
+	char buf[512], *tok, *rest;
+	int i = 0;
+
+	ast_copy_string(buf, order, sizeof(buf));
+	rest = buf;
+	while ((tok = strsep(&rest, ","))) {
+		tok = ast_strip(tok);
+		if (ast_strlen_zero(tok)) {
+			continue;
+		}
+		if (!strcasecmp(tok, codec)) {
+			return i;
+		}
+		i++;
+	}
+	return RANK_NONE;
 }
 
 static int leg_get(struct leg *l, const char *uniqueid)
@@ -125,19 +151,52 @@ static int still_bridged(struct leg *l, const char *bridge_id)
 	return res;
 }
 
+/* wait until both legs use the same codec, a leg is gone, or SETTLE_MS passed */
+static void settle(struct job *job)
+{
+	int t;
+
+	for (t = 0; t < SETTLE_MS; t += POLL_MS) {
+		struct ast_channel *c[2];
+		char codec[2][32] = { "", "" };
+		int i, gone = 0;
+
+		usleep(POLL_MS * 1000);
+		for (i = 0; i < 2; i++) {
+			if (!(c[i] = ast_channel_get_by_name(job->uid[i]))) {
+				gone = 1;
+				continue;
+			}
+			ast_channel_lock(c[i]);
+			if (ast_channel_rawwriteformat(c[i])) {
+				ast_copy_string(codec[i], ast_format_get_codec_name(ast_channel_rawwriteformat(c[i])), sizeof(codec[i]));
+			}
+			ast_channel_unlock(c[i]);
+			ast_channel_unref(c[i]);
+		}
+		if (gone || !strcasecmp(codec[0], codec[1])) {
+			return;
+		}
+	}
+}
+
 static void *align_thread(void *data)
 {
 	struct job *job = data;
-	char order[512], tried[512] = ",", last[40] = "";
+	char order[512], order_all[512], tried[512] = ",", last[40] = "";
 	int round;
 
 	for (round = 0; round <= CODEC_ALIGN_TRIES; round++) { /* the last round only checks the result */
 		struct leg l[2];
 		char *tok, *rest;
 		const char *target = NULL;
-		int i, ok = 1;
+		int i, ok = 1, qfloor, pos;
 
-		usleep(round ? SETTLE_MS * 1000 : 200 * 1000);
+		if (round) {
+			settle(job);
+		} else {
+			usleep(200 * 1000);
+		}
 		for (i = 0; i < 2; i++) {
 			if (leg_get(&l[i], job->uid[i])) {
 				ok = 0;
@@ -180,8 +239,12 @@ static void *align_thread(void *data)
 				o = pbx_builtin_getvar_helper(l[0].chan, "CODEC_ALIGN_ORDER");
 			}
 			ast_copy_string(order, o ? o : DEFAULT_ORDER, sizeof(order));
+			ast_copy_string(order_all, order, sizeof(order_all));
 			ast_channel_unlock(l[0].chan);
 		}
+		/* never below the current quality: the worse of the two codecs in use */
+		qfloor = MAX(rank_of(order, l[0].codec), rank_of(order, l[1].codec));
+		pos = 0;
 		/* best codec allowed on both endpoints that every leg can reach (already uses it, or may be re-INVITEd) */
 		rest = order;
 		while ((tok = strsep(&rest, ","))) {
@@ -189,7 +252,13 @@ static void *align_thread(void *data)
 
 			tok = ast_strip(tok);
 			snprintf(mark, sizeof(mark), ",%s,", tok);
-			if (ast_strlen_zero(tok) || strstr(tried, mark)) {
+			if (ast_strlen_zero(tok)) {
+				continue;
+			}
+			if (pos++ > qfloor) {
+				break; /* worse than what the call has now */
+			}
+			if (strstr(tried, mark)) {
 				continue;
 			}
 			if (!in_list(l[0].allow, tok) || !in_list(l[1].allow, tok)) {
@@ -202,8 +271,9 @@ static void *align_thread(void *data)
 			break;
 		}
 		if (!target) {
-			ast_log(LOG_NOTICE, "codec_align: %s (%s) <-> %s (%s): no common codec reachable, transcoding stays\n",
-				l[0].name, l[0].codec, l[1].name, l[1].codec);
+			ast_log(LOG_NOTICE, "codec_align: %s (%s) <-> %s (%s): no common codec at least as good as %s reachable, transcoding stays\n",
+				l[0].name, l[0].codec, l[1].name, l[1].codec,
+				rank_of(order_all, l[0].codec) >= rank_of(order_all, l[1].codec) ? l[0].codec : l[1].codec);
 			leg_put(&l[0]);
 			leg_put(&l[1]);
 			break;

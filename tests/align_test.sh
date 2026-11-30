@@ -2,10 +2,17 @@
 # res_codec_align test: caller (sip_amr_test.py variant $1) -> Dial -> UAS (variant $2) through the endpoint
 # $AMR_TEST_CALLEE_EP (e.g. a G.722-only phone endpoint): which codec does each leg get, is there transcoding?
 # usage: align_test.sh phone g722   (needs sip_amr_test.py and uas.py from asterisk-amr/tests in this directory)
-# env: AMR_TEST_HOST, AMR_TEST_USER (caller endpoint), AMR_TEST_CONTEXT, AMR_TEST_CALLEE_EP
+# env: AMR_TEST_HOST, AMR_TEST_USER (caller endpoint), AMR_TEST_CONTEXT, AMR_TEST_CALLEE_EP,
+#      AMR_TEST_CALLEE_OFFER (codecs offered to the callee, e.g. g722 - for a caller without the callee's codec)
 cd "$(dirname "$0")"
 H=${AMR_TEST_HOST:-127.0.0.1}; U=${AMR_TEST_USER:-amrtest}; C=${AMR_TEST_CONTEXT:-default}; EP=${AMR_TEST_CALLEE_EP:-$U}
-asterisk -rx "dialplan add extension 9996,1,Dial(PJSIP/$EP/sip:uas@$H:5099,10) into $C" >/dev/null
+B=""
+if [ -n "$AMR_TEST_CALLEE_OFFER" ]; then
+  asterisk -rx "dialplan add extension s,1,Set(PJSIP_MEDIA_OFFER(audio)=$AMR_TEST_CALLEE_OFFER) into aligntestoffer" >/dev/null
+  asterisk -rx "dialplan add extension s,2,Return() into aligntestoffer" >/dev/null
+  B=",b(aligntestoffer^s^1)"
+fi
+asterisk -rx "dialplan add extension 9996,1,Dial(PJSIP/$EP/sip:uas@$H:5099,10$B) into $C" >/dev/null
 pkill -f "[u]as.py 5099"; while ss -uln | grep -q ":5099 "; do sleep 0.2; done
 AMR_TEST_HOST=$H timeout 25 python3 -I uas.py 5099 $2 /tmp/uas.bin 4 > /tmp/uas.log 2>&1 &
 u=$!; sleep 0.5
@@ -18,3 +25,4 @@ done
 asterisk -rx "bridge show all" | awk 'NR>1{print "  bridge technology: "$5}'
 wait $c; wait $u; echo "  caller log: $(tr "\n" " " < /tmp/caller.log)"; echo "  uas log: $(cat /tmp/uas.log)"
 asterisk -rx "dialplan remove extension 9996@$C" >/dev/null
+[ -n "$AMR_TEST_CALLEE_OFFER" ] && asterisk -rx "dialplan remove context aligntestoffer" >/dev/null
