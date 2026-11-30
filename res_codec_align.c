@@ -224,6 +224,50 @@ static void legs_fix_paths(struct leg *l)
 	}
 }
 
+/*
+ * Comfort noise while transcoding (2026-11-30): a leg sending EVS/AMR-WB/AMR with DTX sends only a SID frame
+ * every 160-240 ms during speech pauses. A translator produces output only for input, so the other (e.g.
+ * G.722) leg got 20 ms of comfort noise followed by ~220 ms of nothing - the background "pumps". With a
+ * jitter buffer on the DTX leg, every missing 20 ms slot becomes an interpolated (empty) frame, and the
+ * EVS/AMR decoders (asterisk-evs/asterisk-amr) generate comfort noise from their CNG state for it. Only when
+ * transcoding stays: the jitter buffer would prevent a native RTP bridge. CODEC_ALIGN_DTXFILL=no disables it.
+ * The fixed jitter buffer: the adaptive one stops interpolating after 10 frames (max_contig_interp, hard-coded
+ * in abstract_jb.c) and treats the rest of the pause as silence, but SIDs come only every 160-240 ms.
+ * Constant delay = its size.
+ */
+#define DTXFILL_JB_MS "60"
+static int dtx_codec(const char *codec)
+{
+	return !strcasecmp(codec, "evs") || !strcasecmp(codec, "amrwb") || !strcasecmp(codec, "amr");
+}
+
+static void legs_dtx_fill(struct leg *l)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		const char *v;
+		int off;
+
+		if (!dtx_codec(l[i].codec) || !strcasecmp(l[i].codec, l[!i].codec)) {
+			continue;
+		}
+		ast_channel_lock(l[i].chan);
+		v = pbx_builtin_getvar_helper(l[i].chan, "CODEC_ALIGN_DTXFILL");
+		off = v && ast_false(v);
+		ast_channel_unlock(l[i].chan);
+		if (off) {
+			continue;
+		}
+		if (ast_func_write(l[i].chan, "JITTERBUFFER(fixed)", DTXFILL_JB_MS)) {
+			ast_log(LOG_WARNING, "codec_align: %s: could not enable the jitter buffer for comfort noise\n", l[i].name);
+		} else {
+			ast_log(LOG_NOTICE, "codec_align: %s: jitter buffer on (fixed %s ms; %s DTX -> comfort noise while transcoding to %s)\n",
+				l[i].name, DTXFILL_JB_MS, l[i].codec, l[!i].codec);
+		}
+	}
+}
+
 /* wait until both legs use the same codec, a leg is gone, or SETTLE_MS passed */
 static void settle(struct job *job)
 {
@@ -301,6 +345,7 @@ static void *align_thread(void *data)
 		if (round == CODEC_ALIGN_TRIES) {
 			ast_log(LOG_NOTICE, "codec_align: %s <-> %s: giving up after %d re-INVITE rounds, transcoding stays\n",
 				l[0].name, l[1].name, CODEC_ALIGN_TRIES);
+			legs_dtx_fill(l);
 			leg_put(&l[0]);
 			leg_put(&l[1]);
 			break;
@@ -348,6 +393,7 @@ static void *align_thread(void *data)
 			ast_log(LOG_NOTICE, "codec_align: %s (%s) <-> %s (%s): no common codec at least as good as %s reachable, transcoding stays\n",
 				l[0].name, l[0].codec, l[1].name, l[1].codec,
 				rank_of(order_all, l[0].codec) >= rank_of(order_all, l[1].codec) ? l[0].codec : l[1].codec);
+			legs_dtx_fill(l);
 			leg_put(&l[0]);
 			leg_put(&l[1]);
 			break;

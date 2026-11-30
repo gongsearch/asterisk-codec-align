@@ -64,6 +64,22 @@ Optional ranking, best first (`[globals]` in `extensions.conf`, or a channel var
 That is also the default. The ranking is both the preference and the quality scale used by the
 floor above.
 
+### Comfort noise while transcoding (EVS/AMR DTX)
+
+Mobiles send EVS/AMR-WB with DTX: during speech pauses only a SID frame every 160-240 ms. A translator produces
+output only for input, so a G.722/G.711 leg got 20 ms of comfort noise and then ~220 ms of nothing (measured:
+583 packets in 45 s instead of 2250). When transcoding stays, the module therefore switches on a fixed 60 ms
+jitter buffer (`JITTERBUFFER(fixed)=60`) on the leg with DTX (EVS, AMR-WB, AMR): every missing 20 ms slot becomes
+an interpolated frame, and the EVS/AMR decoders of asterisk-evs/asterisk-amr generate comfort noise (or
+conceal a loss) from their CNG state. Result: one packet every 20 ms on the other leg. The adaptive jitter buffer
+does not work here: it stops interpolating after 10 frames (`max_contig_interp`, hard-coded in `abstract_jb.c`).
+
+Not used when both legs share a codec (it would prevent the native RTP bridge). Costs 60 ms delay on these
+calls. Needs `func_jitterbuffer.so` loaded (`modules.conf` with `autoload=no`: `load => func_jitterbuffer.so`).
+Disable with `CODEC_ALIGN_DTXFILL=no` (channel variable, e.g. `set_var` on the endpoint). Note: some mobiles
+code their SID frames almost silent (noise suppression; the 3GPP reference decoder gives about -95 dBFS) –
+then the pauses stay quiet, but the stream is continuous.
+
 ### DTMF: needed for a native RTP bridge
 
 Once both legs share a codec, Asterisk can switch the bridge to `native_rtp`, but only if both legs send DTMF
@@ -113,7 +129,8 @@ Every decision and its outcome is logged as NOTICE (e.g. the `messages` log chan
 
 Other outcomes: `re-INVITE to <codec> not accepted` (the next candidate is tried), `giving up after 3
 re-INVITE rounds, transcoding stays`, and `no common codec at least as good as <codec> reachable,
-transcoding stays`. Calls where both
+transcoding stays`. When transcoding stays on a DTX leg: `jitter buffer on (fixed 60 ms; evs DTX -> comfort noise
+while transcoding to g722)`. Calls where both
 legs already use the same codec are logged at debug level 1 only.
 
 ## Test
