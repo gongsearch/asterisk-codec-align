@@ -66,6 +66,17 @@ EVS, re-INVITEd to G.722 after bridging, and the bridge switched from `simple_br
 Not yet tested against many real devices; a device that drops the call on a rejected re-INVITE would be a
 problem (RFC 3261/3264 keep the session in that case).
 
+## Log messages
+
+Every decision and its outcome is logged as NOTICE (e.g. the `messages` log channel):
+
+	codec_align: PJSIP/8900-00000003 uses evs, PJSIP/1000-00000004 uses g722 -> re-INVITE PJSIP/8900-00000003 to g722
+	codec_align: PJSIP/8900-00000003 and PJSIP/1000-00000004 now both use g722 (re-INVITE accepted)
+
+Other outcomes: `re-INVITE to <codec> not accepted` (the next candidate is tried), `giving up after 3
+re-INVITE rounds, transcoding stays`, and `no common codec reachable, transcoding stays`. Calls where both
+legs already use the same codec are logged at debug level 1 only.
+
 ## Test
 
 `tests/align_test.sh` (with `sip_amr_test.py` and `uas.py` from asterisk-amr's `tests/`): a caller offering

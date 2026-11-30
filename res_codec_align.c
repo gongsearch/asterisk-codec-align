@@ -128,10 +128,10 @@ static int still_bridged(struct leg *l, const char *bridge_id)
 static void *align_thread(void *data)
 {
 	struct job *job = data;
-	char order[512], tried[512] = ",";
+	char order[512], tried[512] = ",", last[40] = "";
 	int round;
 
-	for (round = 0; round < CODEC_ALIGN_TRIES; round++) {
+	for (round = 0; round <= CODEC_ALIGN_TRIES; round++) { /* the last round only checks the result */
 		struct leg l[2];
 		char *tok, *rest;
 		const char *target = NULL;
@@ -147,7 +147,10 @@ static void *align_thread(void *data)
 			ok = 0;
 		}
 		if (!ok || !strcasecmp(l[0].codec, l[1].codec)) {
-			if (ok) {
+			if (ok && *last) {
+				ast_log(LOG_NOTICE, "codec_align: %s and %s now both use %s (re-INVITE accepted)\n",
+					l[0].name, l[1].name, l[0].codec);
+			} else if (ok) {
 				ast_debug(1, "codec_align: %s and %s both use %s\n", l[0].name, l[1].name, l[0].codec);
 			}
 			for (i = 0; i < 2; i++) {
@@ -158,6 +161,17 @@ static void *align_thread(void *data)
 			break;
 		}
 
+		if (*last) {
+			ast_log(LOG_NOTICE, "codec_align: %s (%s) <-> %s (%s): re-INVITE to %s not accepted\n",
+				l[0].name, l[0].codec, l[1].name, l[1].codec, last);
+		}
+		if (round == CODEC_ALIGN_TRIES) {
+			ast_log(LOG_NOTICE, "codec_align: %s <-> %s: giving up after %d re-INVITE rounds, transcoding stays\n",
+				l[0].name, l[1].name, CODEC_ALIGN_TRIES);
+			leg_put(&l[0]);
+			leg_put(&l[1]);
+			break;
+		}
 		{
 			const char *o = pbx_builtin_getvar_helper(NULL, "CODEC_ALIGN_ORDER");
 
@@ -188,16 +202,17 @@ static void *align_thread(void *data)
 			break;
 		}
 		if (!target) {
-			ast_verb(3, "codec_align: %s (%s) <-> %s (%s): no common codec reachable, transcoding stays\n",
+			ast_log(LOG_NOTICE, "codec_align: %s (%s) <-> %s (%s): no common codec reachable, transcoding stays\n",
 				l[0].name, l[0].codec, l[1].name, l[1].codec);
 			leg_put(&l[0]);
 			leg_put(&l[1]);
 			break;
 		}
 		snprintf(tried + strlen(tried), sizeof(tried) - strlen(tried), "%s,", target);
+		ast_copy_string(last, target, sizeof(last));
 		for (i = 0; i < 2; i++) {
 			if (strcasecmp(l[i].codec, target)) {
-				ast_verb(3, "codec_align: %s uses %s, %s uses %s -> re-INVITE %s to %s\n",
+				ast_log(LOG_NOTICE, "codec_align: %s uses %s, %s uses %s -> re-INVITE %s to %s\n",
 					l[i].name, l[i].codec, l[!i].name, l[!i].codec, l[i].name, target);
 				ast_func_write(l[i].chan, "PJSIP_MEDIA_OFFER(audio)", target);
 				ast_func_write(l[i].chan, "PJSIP_SEND_SESSION_REFRESH()", "invite");
