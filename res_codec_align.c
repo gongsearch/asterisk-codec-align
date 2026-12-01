@@ -52,7 +52,8 @@
 #include "asterisk/translate.h"
 #include "asterisk/utils.h"
 
-#define DEFAULT_ORDER "evs,opus,amrwb,g722,siren14,g719,siren7,slin16,speex16,alaw,ulaw,g726,gsm,ilbc,g729,amr"
+/* by speech quality: fullband/super-wideband, wideband (7 kHz), narrowband (3.4 kHz) */
+#define DEFAULT_ORDER "evs,opus,g719,siren14,slin16,amrwb,g722,siren7,speex16,alaw,ulaw,amr,g726,ilbc,g729,gsm"
 #define CODEC_ALIGN_TRIES 3
 #define SETTLE_MS 8000 /* max. time for a re-INVITE to complete (mobile networks can take seconds) */
 #define POLL_MS 250

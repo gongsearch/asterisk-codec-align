@@ -64,10 +64,18 @@ provider handles re-INVITEs with a codec change (some do not).
 
 Optional ranking, best first (`[globals]` in `extensions.conf`, or a channel variable):
 
-	CODEC_ALIGN_ORDER = evs,opus,amrwb,g722,siren14,g719,siren7,slin16,speex16,alaw,ulaw,g726,gsm,ilbc,g729,amr
+	CODEC_ALIGN_ORDER = evs,opus,g719,siren14,slin16,amrwb,g722,siren7,speex16,alaw,ulaw,amr,g726,ilbc,g729,gsm
 
 That is also the default. The ranking is both the preference and the quality scale used by the
-floor above.
+floor above. The default is ordered by speech quality, in bands:
+
+- fullband/super-wideband: EVS and Opus (both up to 20 kHz audio and robust against loss) first, then G.719
+  (20 kHz), Siren14 (14 kHz) and uncompressed 16 kHz audio (`slin16`);
+- wideband (7 kHz): AMR-WB, G.722, Siren7, Speex16;
+- narrowband (3.4 kHz): G.711 (alaw before ulaw), AMR (12.2 kbit/s at best), G.726, iLBC, G.729, GSM.
+
+Only codecs that both legs negotiated and that Asterisk can transcode are ever chosen, so entries for codecs
+that are not loaded do no harm. Put your own preference first if it differs (e.g. G.722 before AMR-WB).
 
 ### Comfort noise while transcoding (EVS/AMR/Opus DTX)
 
