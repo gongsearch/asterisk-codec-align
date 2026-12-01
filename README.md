@@ -29,9 +29,11 @@ Asterisk's `genericplc` can stay off.
 | Codec | Recovery and concealment |
 |---|---|
 | Opus | in-band FEC of the next packet, then Deep REDundancy (DRED, up to 1 s from later packets), then the neural deep PLC of libopus; the FEC strength follows the loss the peer reports via RTCP |
-| EVS | partial copies of channel-aware mode and redundant frames (both switched on by the reported loss), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
+| EVS | redundant frames (switched on by the reported loss; partial copies of a peer's channel-aware mode are used), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
 | AMR, AMR-WB | redundant frames (RFC 4867, switched on by the reported loss), then the concealment of the OpenCORE decoder; CMR asks the peer for a lower bit rate (against congestion) |
 | G.711, G.722 | waveform substitution in the spirit of ITU-T G.711 Appendix I, at 8 and 16 kHz |
+
+Which protection pays off at which loss was measured with ViSQOL: [measured speech quality](https://github.com/gongsearch/asterisk-hd-voice#measured-speech-quality).
 
 ## What this repository contains
 
