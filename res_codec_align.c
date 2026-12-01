@@ -276,9 +276,12 @@ static void legs_fix_paths(struct leg *l)
  * transcoding stays: the jitter buffer would prevent a native RTP bridge. CODEC_ALIGN_DTXFILL=no disables it.
  * The fixed jitter buffer: the adaptive one stops interpolating after 10 frames (max_contig_interp, hard-coded
  * in abstract_jb.c) and treats the rest of the pause as silence, but SIDs come only every 160-240 ms.
- * Constant delay = its size.
+ * Constant delay = its size. 2026-12-01: 20 ms by default (was 60): measured with a real EVS DTX stream from a
+ * mobile and 0-30 ms of added jitter, 20, 40 and 60 ms give the same continuity (a packet every 20 ms) and the
+ * same speech quality, and 20 ms has 60 ms less delay. Trunk legs measured 0-0.1 ms jitter. CODEC_ALIGN_DTXFILL=<ms>
+ * sets another size for a leg (e.g. 40 behind a jittery link).
  */
-#define DTXFILL_JB_MS "60"
+#define DTXFILL_JB_MS 20
 static int dtx_codec(const char *codec)
 {
 	return !strcasecmp(codec, "evs") || !strcasecmp(codec, "amrwb") || !strcasecmp(codec, "amr")
@@ -291,7 +294,8 @@ static void legs_dtx_fill(struct leg *l)
 
 	for (i = 0; i < 2; i++) {
 		const char *v;
-		int off;
+		int off, ms = DTXFILL_JB_MS;
+		char size[16];
 
 		if (!dtx_codec(l[i].codec) || !strcasecmp(l[i].codec, l[!i].codec)) {
 			continue;
@@ -299,15 +303,19 @@ static void legs_dtx_fill(struct leg *l)
 		ast_channel_lock(l[i].chan);
 		v = pbx_builtin_getvar_helper(l[i].chan, "CODEC_ALIGN_DTXFILL");
 		off = v && ast_false(v);
+		if (v && atoi(v) >= 20 && atoi(v) <= 500) {
+			ms = atoi(v); /* CODEC_ALIGN_DTXFILL=<ms>: size of the fixed jitter buffer */
+		}
 		ast_channel_unlock(l[i].chan);
 		if (off) {
 			continue;
 		}
-		if (ast_func_write(l[i].chan, "JITTERBUFFER(fixed)", DTXFILL_JB_MS)) {
+		snprintf(size, sizeof(size), "%d", ms);
+		if (ast_func_write(l[i].chan, "JITTERBUFFER(fixed)", size)) {
 			ast_log(LOG_WARNING, "codec_align: %s: could not enable the jitter buffer for comfort noise\n", l[i].name);
 		} else {
 			ast_log(LOG_NOTICE, "codec_align: %s: jitter buffer on (fixed %s ms; %s DTX -> comfort noise while transcoding to %s)\n",
-				l[i].name, DTXFILL_JB_MS, l[i].codec, l[!i].codec);
+				l[i].name, size, l[i].codec, l[!i].codec);
 		}
 	}
 }

@@ -8,7 +8,11 @@ x86_64); GPL-2.0.
 ## Part of a set
 
 Five repositories for Asterisk 24 that are used together on a production system (VoLTE and SIP trunks, DECT
-phones, softphones). Each one also works on its own.
+phones, softphones). Each one also works on its own; [asterisk-hd-voice](https://github.com/gongsearch/asterisk-hd-voice)
+builds, tests and installs all of them with one script.
+
+[![build](https://github.com/gongsearch/asterisk-codec-align/actions/workflows/build.yml/badge.svg)](https://github.com/gongsearch/asterisk-codec-align/actions/workflows/build.yml)
+(every push: Asterisk 24.0.0 with the whole set built and tested)
 
 | Repository | What it adds |
 |---|---|
@@ -17,6 +21,7 @@ phones, softphones). Each one also works on its own.
 | [asterisk-opus](https://github.com/gongsearch/asterisk-opus) (branch `asterisk-24`) | open-source Opus transcoding with libopus 1.6: FEC, DRED, deep PLC, FEC adapted to the reported loss |
 | [asterisk-plc](https://github.com/gongsearch/asterisk-plc) | packet loss concealment for G.711 and G.722 |
 | **asterisk-codec-align** (this repository) | re-INVITEs bridged call legs to a common codec, so Asterisk does not transcode; comfort noise for DTX legs, RTCP quality samples |
+| [asterisk-hd-voice](https://github.com/gongsearch/asterisk-hd-voice) | `compile.sh`: builds, tests and installs Asterisk 24 with all five |
 
 **Packet loss across the set:** every decoder conceals lost packets itself (no jitter buffer needed), so
 Asterisk's `genericplc` can stay off.
@@ -46,7 +51,7 @@ Asterisk's `genericplc` can stay off.
   (RFC 3261); a rejection (488) ends the round at once and the next candidate is tried, at most three rounds.
 * **Translation paths repaired** after the re-INVITE (stale translators, ASTERISK-22366)
   ([details](#translation-paths-after-the-re-invite)).
-* **Comfort noise while transcoding stays:** a fixed 60 ms jitter buffer on legs with DTX (EVS, AMR, Opus)
+* **Comfort noise while transcoding stays:** a fixed 20 ms jitter buffer on legs with DTX (EVS, AMR, Opus)
   ([details](#comfort-noise-while-transcoding-evsamropus-dtx)).
 * **Call quality samples:** the RTCP statistics of every PJSIP channel every 2 s in `QOS_RTCP`, for logging at
   hangup ([details](#call-quality-samples-qos_rtcp)).
@@ -140,15 +145,18 @@ that are not loaded do no harm. Put your own preference first if it differs (e.g
 
 Mobiles send EVS/AMR-WB with DTX: during speech pauses only a SID frame every 160-240 ms. A translator produces
 output only for input, so a G.722/G.711 leg got 20 ms of comfort noise and then ~220 ms of nothing (measured:
-583 packets in 45 s instead of 2250). When transcoding stays, the module therefore switches on a fixed 60 ms
-jitter buffer (`JITTERBUFFER(fixed)=60`) on the leg with DTX (EVS, AMR-WB, AMR, Opus): every missing 20 ms slot becomes
+583 packets in 45 s instead of 2250). When transcoding stays, the module therefore switches on a fixed 20 ms
+jitter buffer (`JITTERBUFFER(fixed)=20`) on the leg with DTX (EVS, AMR-WB, AMR, Opus): every missing 20 ms slot becomes
 an interpolated frame, and the EVS/AMR decoders of asterisk-evs/asterisk-amr generate comfort noise (or
 conceal a loss) from their CNG state; for Opus the decoder of [asterisk-opus](https://github.com/gongsearch/asterisk-opus)
 (branch `asterisk-24`). Result: one packet every 20 ms on the other leg. The adaptive jitter buffer
 does not work here: it stops interpolating after 10 frames (`max_contig_interp`, hard-coded in `abstract_jb.c`).
 
-Not used when both legs share a codec (it would prevent the native RTP bridge). Costs 60 ms delay on these
-calls. Needs `func_jitterbuffer.so` loaded (`modules.conf` with `autoload=no`: `load => func_jitterbuffer.so`).
+Not used when both legs share a codec (it would prevent the native RTP bridge). Size: 20 ms by default
+(`CODEC_ALIGN_DTXFILL=<ms>` on the endpoint sets another one, e.g. 40 behind a jittery link). Measured with a real EVS
+DTX stream from a mobile plus 0-30 ms of jitter: 20, 40 and 60 ms gave the same continuity and the same speech quality
+(median 33.5 dB against the reference), 20 ms with 60 ms less delay than 60 ms; a VoLTE trunk leg showed 0-0.1 ms of
+jitter. Needs `func_jitterbuffer.so` loaded (`modules.conf` with `autoload=no`: `load => func_jitterbuffer.so`).
 Disable with `CODEC_ALIGN_DTXFILL=no` (channel variable, e.g. `set_var` on the endpoint). Note: some mobiles
 code their SID frames almost silent (noise suppression; the 3GPP reference decoder gives about -95 dBFS) –
 then the pauses stay quiet, but the stream is continuous.
@@ -256,7 +264,7 @@ Every decision and its outcome is logged as NOTICE (e.g. the `messages` log chan
 
 Other outcomes: `re-INVITE to <codec> not accepted` (the next candidate is tried), `giving up after 3
 re-INVITE rounds, transcoding stays`, and `no common codec at least as good as <codec> reachable,
-transcoding stays`. When transcoding stays on a DTX leg: `jitter buffer on (fixed 60 ms; evs DTX -> comfort noise
+transcoding stays`. When transcoding stays on a DTX leg: `jitter buffer on (fixed 20 ms; evs DTX -> comfort noise
 while transcoding to g722)`. Calls where both
 legs already use the same codec are logged at debug level 1 only.
 
