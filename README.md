@@ -49,6 +49,9 @@ Asterisk's `genericplc` can stay off.
   ([details](#comfort-noise-while-transcoding-evsamropus-dtx)).
 * **Call quality samples:** the RTCP statistics of every PJSIP channel every 2 s in `QOS_RTCP`, for logging at
   hangup ([details](#call-quality-samples-qos_rtcp)).
+* **Offered codecs:** the audio codecs of every incoming INVITE / re-INVITE offer, names and order as in the
+  peer's SDP (also codecs Asterisk does not know), in `SDP_OFFER` / `SDP_REOFFER` - e.g. to collect what a trunk
+  offers and find candidates for `allow=` ([details](#offered-codecs-sdp_offer)).
 * **Opt-in per endpoint** (`CODEC_ALIGN=yes`, or `any` for trunks that accept codec re-INVITEs), every decision
   logged as NOTICE.
 
@@ -160,6 +163,48 @@ already (after the peer's BYE), while channel variables live until the channel i
 	[log-qos]
 	exten => s,1,Set(ODBC_QOS(${UNIQUEID})=${CHANNEL(name)},${QOS_RTCP})
 	 same => n,Return()
+
+### Offered codecs (SDP_OFFER)
+
+The dialplan cannot read the SDP of an INVITE: `CHANNEL(audionativeformat)` only shows the negotiated formats,
+without the codecs the endpoint does not allow - exactly the ones worth knowing about. So for every incoming PJSIP
+INVITE with an SDP offer the module sets, before the dialplan starts:
+
+- `SDP_OFFER`: the audio codecs of the initial INVITE, comma-separated, in the peer's order, as `name/rate[/channels]`
+  from its `rtpmap` lines (static payload types without `rtpmap` by RFC 3551, e.g. `PCMA/8000`), e.g.
+  `opus/48000/2,G722/8000,PCMA/8000,PCMU/8000,GSM/8000,telephone-event/48000,telephone-event/8000`;
+- `SDP_REOFFER`: the same for the last re-INVITE offer of the peer.
+
+Example: keep every offer of the trunks in SQLite (func_odbc, `;` instead of `,` because func_odbc splits values at
+commas; in `extensions.conf` a `;` must be escaped):
+
+	[from-trunk]
+	exten => _X.,1,GosubIf($["${SDP_OFFER}"!=""]?log-offer,s,1(${UNIQUEID},offer,${REPLACE(SDP_OFFER,\,,\;)}))
+
+	[log-offer]
+	exten => s,1,Set(ODBC_OFFER(${CHANNEL(endpoint)},${ARG1},${ARG2})=${ARG3})
+	 same => n,Return()
+
+	; func_odbc.conf
+	[OFFER]
+	dsn=asterisk
+	writesql=insert into trunk_offers values(datetime('now','localtime'),'${SQL_ESC(${ARG1})}','${SQL_ESC(${ARG2})}','${SQL_ESC(${ARG3})}','${SQL_ESC(${VAL1})}')
+
+A view then gives the distinct codecs per trunk (`CREATE TABLE trunk_offers(TS, ENDPOINT, CALLID, KIND, CODECS)`):
+
+	CREATE VIEW trunk_codecs AS
+	WITH RECURSIVE split(endpoint, ts, kind, codec, rest) AS (
+	  SELECT ENDPOINT, TS, KIND, '', CODECS || ';' FROM trunk_offers
+	  UNION ALL
+	  SELECT endpoint, ts, kind, substr(rest, 1, instr(rest, ';') - 1), substr(rest, instr(rest, ';') + 1)
+	  FROM split WHERE rest <> '')
+	SELECT endpoint, codec, count(*) AS offers, min(ts) AS first_seen, max(ts) AS last_seen,
+	       group_concat(DISTINCT kind) AS kinds
+	FROM split WHERE codec <> '' GROUP BY endpoint, codec;
+
+Re-INVITE offers can be logged in a hangup handler (`SDP_REOFFER`). Comparing the view with
+`PJSIP_ENDPOINT(<trunk>,allow)` shows the candidates; the trunk's answer to our own offer lists only its pick, so
+only incoming offers show what a trunk can do.
 
 ### DTMF: needed for a native RTP bridge
 

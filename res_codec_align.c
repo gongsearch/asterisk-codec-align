@@ -23,6 +23,12 @@
  *                              own SDP (trunks that accept codec re-INVITEs; an answerer lists only its pick)
  *   CODEC_ALIGN_ORDER=evs,opus,amrwb,g722,...   ranking, best first (default below)
  *
+ * Set by the module on incoming PJSIP calls (2026-12-01), for a permanent list of offered codecs:
+ *   SDP_OFFER    audio codecs of the peer's initial INVITE offer, in its order, e.g.
+ *                "EVS/16000,AMR-WB/16000,G722/8000,PCMA/8000,telephone-event/16000" (also codecs Asterisk
+ *                does not know; static payload types without rtpmap by RFC 3551)
+ *   SDP_REOFFER  the same for the last re-INVITE offer of the peer
+ *
  * This program is free software, distributed under the terms of the GNU General Public License
  * Version 2 (it links against Asterisk).
  */
@@ -44,6 +50,8 @@
 #include "asterisk/logger.h"
 #include "asterisk/module.h"
 #include "asterisk/pbx.h"
+#include <pjsip_ua.h>
+
 #include "asterisk/res_pjsip.h"
 #include "asterisk/res_pjsip_session.h"
 #include "asterisk/rtp_engine.h"
@@ -638,8 +646,111 @@ static void *qos_thread(void *data)
 	return NULL;
 }
 
+/*
+ * 2026-12-01: the codecs a peer offers. The dialplan cannot read the SDP of an INVITE (CHANNEL() only knows
+ * the negotiated formats, without the codecs we do not allow), so this supplement puts the audio codecs of
+ * each offer the peer sends - names as in its SDP, in its order, also unknown ones - into SDP_OFFER (initial
+ * INVITE) or SDP_REOFFER (re-INVITE). It runs after chan_pjsip created the channel.
+ */
+static const char *static_pt_name(int pt)
+{
+	/* RFC 3551 static audio payload types */
+	switch (pt) {
+	case 0: return "PCMU/8000";
+	case 3: return "GSM/8000";
+	case 4: return "G723/8000";
+	case 5: return "DVI4/8000";
+	case 6: return "DVI4/16000";
+	case 7: return "LPC/8000";
+	case 8: return "PCMA/8000";
+	case 9: return "G722/8000";
+	case 10: return "L16/44100/2";
+	case 11: return "L16/44100";
+	case 12: return "QCELP/8000";
+	case 13: return "CN/8000";
+	case 15: return "G728/8000";
+	case 16: return "DVI4/11025";
+	case 17: return "DVI4/22050";
+	case 18: return "G729/8000";
+	default: return NULL;
+	}
+}
+
+static void sdp_audio_codecs(const pjmedia_sdp_session *sdp, struct ast_str **out)
+{
+	unsigned int m, f, a;
+
+	for (m = 0; m < sdp->media_count; m++) {
+		const pjmedia_sdp_media *media = sdp->media[m];
+
+		if (pj_strcmp2(&media->desc.media, "audio") || !media->desc.port) {
+			continue; /* not audio, or a declined stream */
+		}
+		for (f = 0; f < media->desc.fmt_count; f++) {
+			char name[64] = "";
+			const int pt = pj_strtoul(&media->desc.fmt[f]);
+
+			for (a = 0; a < media->attr_count; a++) {
+				pjmedia_sdp_rtpmap rtpmap;
+
+				if (pj_strcmp2(&media->attr[a]->name, "rtpmap")
+					|| pjmedia_sdp_attr_get_rtpmap(media->attr[a], &rtpmap) != PJ_SUCCESS
+					|| pj_strcmp(&rtpmap.pt, &media->desc.fmt[f])) {
+					continue;
+				}
+				snprintf(name, sizeof(name), "%.*s/%u%s%.*s", (int) pj_strlen(&rtpmap.enc_name),
+					pj_strbuf(&rtpmap.enc_name), rtpmap.clock_rate, rtpmap.param.slen ? "/" : "",
+					(int) pj_strlen(&rtpmap.param), pj_strbuf(&rtpmap.param));
+				break;
+			}
+			if (!*name) {
+				const char *s = static_pt_name(pt);
+
+				snprintf(name, sizeof(name), "%s", s ? s : "");
+				if (!*name) {
+					snprintf(name, sizeof(name), "pt%d", pt); /* dynamic type without rtpmap */
+				}
+			}
+			ast_str_append(out, 0, "%s%s", ast_str_strlen(*out) ? "," : "", name);
+		}
+	}
+}
+
+static int offer_incoming_request(struct ast_sip_session *session, struct pjsip_rx_data *rdata)
+{
+	pjsip_rdata_sdp_info *info;
+	struct ast_str *codecs;
+
+	if (!session->channel || rdata->msg_info.msg->line.req.method.id != PJSIP_INVITE_METHOD) {
+		return 0;
+	}
+	info = pjsip_rdata_get_sdp_info(rdata);
+	if (!info || !info->sdp || info->sdp_err != PJ_SUCCESS) {
+		return 0; /* no offer in this INVITE (late offer) */
+	}
+	if (!(codecs = ast_str_create(256))) {
+		return 0;
+	}
+	sdp_audio_codecs(info->sdp, &codecs);
+	if (ast_str_strlen(codecs)) {
+		/* an initial INVITE has no To tag; a re-INVITE within the dialog has one */
+		const int reinvite = rdata->msg_info.to && rdata->msg_info.to->tag.slen;
+
+		pbx_builtin_setvar_helper(session->channel, reinvite ? "SDP_REOFFER" : "SDP_OFFER", ast_str_buffer(codecs));
+	}
+	ast_free(codecs);
+	return 0;
+}
+
+static struct ast_sip_session_supplement offer_supplement = {
+	.method = "INVITE",
+	.priority = AST_SIP_SUPPLEMENT_PRIORITY_CHANNEL + 1,
+	.incoming_request = offer_incoming_request,
+};
+
 static int unload_module(void)
 {
+	ast_sip_session_unregister_supplement(&offer_supplement);
 	if (qos_thread_id != AST_PTHREADT_NULL) {
 		ast_mutex_lock(&qos_lock);
 		qos_stop = 1;
@@ -664,6 +775,7 @@ static int load_module(void)
 		unload_module();
 		return AST_MODULE_LOAD_DECLINE;
 	}
+	ast_sip_session_register_supplement(&offer_supplement);
 	qos_stop = 0;
 	ast_cond_init(&qos_cond, NULL);
 	if (ast_pthread_create_background(&qos_thread_id, NULL, qos_thread, NULL)) {
