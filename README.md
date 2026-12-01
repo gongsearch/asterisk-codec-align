@@ -49,7 +49,8 @@ Asterisk's `genericplc` can stay off.
   ([details](#comfort-noise-while-transcoding-evsamropus-dtx)).
 * **Call quality samples:** the RTCP statistics of every PJSIP channel every 2 s in `QOS_RTCP`, for logging at
   hangup ([details](#call-quality-samples-qos_rtcp)).
-* **Opt-in per endpoint** (`CODEC_ALIGN=yes`), every decision logged as NOTICE.
+* **Opt-in per endpoint** (`CODEC_ALIGN=yes`, or `any` for trunks that accept codec re-INVITEs), every decision
+  logged as NOTICE.
 
 ## The problem
 
@@ -70,8 +71,10 @@ When a bridge holds exactly two PJSIP channels in state Up that use different au
 2. picks the best of them according to `CODEC_ALIGN_ORDER` that every leg either already uses or may be
    re-negotiated to – a leg is only re-INVITEd to a codec its device listed in its own SDP (offer or answer;
    read from the send payload types of its RTP instance). A softphone set to Opus only answered a re-INVITE
-   to G.722 with an SDP without codecs, and the call had no audio afterwards. For an outgoing leg, Asterisk's
-   own offer also leaves payload types there, so the check is less strict; such a device rejects cleanly (488),
+   to G.722 with an SDP without codecs, and the call had no audio afterwards. An answerer often lists only the
+   codec it picked (a German VoLTE trunk answered our offer with EVS only, although it accepts a re-INVITE to
+   G.722), so for trunks that handle codec re-INVITEs set `CODEC_ALIGN=any`: such a leg may be re-INVITEd to
+   every codec allowed on its endpoint,
 3. sends a re-INVITE with only that codec to the leg(s) that use another one
    (`PJSIP_MEDIA_OFFER(audio)` + `PJSIP_SEND_SESSION_REFRESH()`).
 
@@ -98,8 +101,8 @@ so only codecs ranked at least as high as that one (in `CODEC_ALIGN_ORDER`) are 
 can become EVS, AMR-WB or G.722, but never G.711: if the leg rejects G.722, the call keeps transcoding
 EVS <-> G.722 instead of falling back to narrowband. A codec missing from the ranking counts as worst.
 
-Only legs whose endpoint sets `CODEC_ALIGN=yes` are re-INVITEd. Leave it off for trunks unless you know the
-provider handles re-INVITEs with a codec change (some do not).
+Only legs whose endpoint sets `CODEC_ALIGN=yes` (or `any`) are re-INVITEd. Leave it off for trunks unless you
+know the provider handles re-INVITEs with a codec change (some do not); for such a trunk use `any` (see above).
 
 ## Configuration
 
@@ -109,6 +112,10 @@ provider handles re-INVITEs with a codec change (some do not).
 	type = endpoint
 	set_var = CODEC_ALIGN=yes
 	allow = !all,g722,alaw,ulaw
+
+	[my-trunk]   ; a provider that accepts codec re-INVITEs
+	type = endpoint
+	set_var = CODEC_ALIGN=any
 
 Optional ranking, best first (`[globals]` in `extensions.conf`, or a channel variable):
 

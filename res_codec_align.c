@@ -19,6 +19,8 @@
  *
  * Variables (channel or [globals]):
  *   CODEC_ALIGN=yes            on endpoints that may be re-INVITEd (pjsip.conf set_var)
+ *   CODEC_ALIGN=any            same, and to every allowed codec, also one the device did not list in its
+ *                              own SDP (trunks that accept codec re-INVITEs; an answerer lists only its pick)
  *   CODEC_ALIGN_ORDER=evs,opus,amrwb,g722,...   ranking, best first (default below)
  *
  * This program is free software, distributed under the terms of the GNU General Public License
@@ -67,6 +69,7 @@ struct leg {
 	char codec[32];
 	char allow[512];
 	int eligible;
+	int any_codec; /* CODEC_ALIGN=any: may be re-INVITEd to every allowed codec, not only those in its own SDP */
 };
 
 struct job {
@@ -128,7 +131,8 @@ static int leg_get(struct leg *l, const char *uniqueid)
 	f = ast_channel_rawwriteformat(l->chan);
 	ast_copy_string(l->codec, f ? ast_format_get_codec_name(f) : "", sizeof(l->codec));
 	v = pbx_builtin_getvar_helper(l->chan, "CODEC_ALIGN");
-	l->eligible = v && ast_true(v);
+	l->any_codec = v && !strcasecmp(v, "any");
+	l->eligible = v && (ast_true(v) || l->any_codec);
 	ast_channel_unlock(l->chan);
 
 	if (ast_func_read(l->chan, "CHANNEL(endpoint)", ep, sizeof(ep)) || ast_strlen_zero(ep)) {
@@ -503,8 +507,13 @@ static void *align_thread(void *data)
 			 * set to Opus only answered a re-INVITE to G.722 with an SDP without codecs, and the call had no
 			 * audio afterwards.
 			 */
-			if ((strcasecmp(l[0].codec, tok) && !peer_has(l[0].chan, tok))
-				|| (strcasecmp(l[1].codec, tok) && !peer_has(l[1].chan, tok))) {
+			/*
+			 * 2026-12-01: CODEC_ALIGN=any (trunks that handle codec re-INVITEs, e.g. o2 and sipgate) skips this
+			 * check: as the answerer of our offer, o2 lists only the codec it picked (EVS), although it accepts a
+			 * re-INVITE to G.722 - so an outgoing call through it was never aligned.
+			 */
+			if ((strcasecmp(l[0].codec, tok) && !l[0].any_codec && !peer_has(l[0].chan, tok))
+				|| (strcasecmp(l[1].codec, tok) && !l[1].any_codec && !peer_has(l[1].chan, tok))) {
 				continue;
 			}
 			target = tok;
