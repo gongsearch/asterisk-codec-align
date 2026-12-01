@@ -41,7 +41,8 @@ Asterisk's `genericplc` can stay off.
   re-INVITEd to the best codec both can use; the bridge can then become a native RTP bridge ([details](#what-it-does)).
 * **Speech quality first:** never to a codec worse than the worse of the two in use; ranking by speech quality,
   configurable with `CODEC_ALIGN_ORDER` ([details](#speech-quality-first)).
-* **Safe re-INVITEs:** only to codecs the device listed in its own SDP; waits for the ACK of an incoming call
+* **Safe re-INVITEs:** only to codecs the device listed in its own SDP (trunks with `CODEC_ALIGN=any`: every
+  allowed codec, since an answerer lists only its pick); waits for the ACK of an incoming call
   (RFC 3261); a rejection (488) ends the round at once and the next candidate is tried, at most three rounds.
 * **Translation paths repaired** after the re-INVITE (stale translators, ASTERISK-22366)
   ([details](#translation-paths-after-the-re-invite)).
