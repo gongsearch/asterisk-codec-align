@@ -1,7 +1,55 @@
 # res_codec_align – no transcoding when both parties share a codec
 
-An Asterisk module that re-negotiates (re-INVITEs) internal call legs to a common codec after a
-two-party call has been bridged, so Asterisk does not transcode when both parties could talk directly.
+**An Asterisk module (no core patch) that re-negotiates bridged two-party calls to a common codec, so Asterisk
+does not transcode – speech quality first. While transcoding stays, it keeps DTX legs filled with comfort noise,
+and it samples the RTCP call quality of every PJSIP channel.** Asterisk 18+, tested with 24.0.0 (Debian 13,
+x86_64); GPL-2.0.
+
+## Part of a set
+
+Five repositories for Asterisk 24 that are used together on a production system (VoLTE and SIP trunks, DECT
+phones, softphones). Each one also works on its own.
+
+| Repository | What it adds |
+|---|---|
+| [asterisk-amr](https://github.com/gongsearch/asterisk-amr) (branch `asterisk-24`) | AMR and AMR-WB: transcoding and pass-through, the complete RFC 4867 payload format, redundancy and CMR rate adaptation |
+| [asterisk-evs](https://github.com/gongsearch/asterisk-evs) (branch `asterisk-24`) | 3GPP EVS (the VoLTE codec): transcoding and pass-through, channel-aware mode, CMR, EVS AMR-WB IO <-> AMR-WB |
+| [asterisk-opus](https://github.com/gongsearch/asterisk-opus) (branch `asterisk-24`) | open-source Opus transcoding with libopus 1.6: FEC, DRED, deep PLC, FEC adapted to the reported loss |
+| [asterisk-plc](https://github.com/gongsearch/asterisk-plc) | packet loss concealment for G.711 and G.722 |
+| **asterisk-codec-align** (this repository) | re-INVITEs bridged call legs to a common codec, so Asterisk does not transcode; comfort noise for DTX legs, RTCP quality samples |
+
+**Packet loss across the set:** every decoder conceals lost packets itself (no jitter buffer needed), so
+Asterisk's `genericplc` can stay off.
+
+| Codec | Recovery and concealment |
+|---|---|
+| Opus | in-band FEC of the next packet, then Deep REDundancy (DRED, up to 1 s from later packets), then the neural deep PLC of libopus; the FEC strength follows the loss the peer reports via RTCP |
+| EVS | partial copies of channel-aware mode and redundant frames (both switched on by the reported loss), then the concealment of the 3GPP decoder; comfort noise in DTX pauses |
+| AMR, AMR-WB | redundant frames (RFC 4867, switched on by the reported loss), then the concealment of the OpenCORE decoder; CMR asks the peer for a lower bit rate (against congestion) |
+| G.711, G.722 | waveform substitution in the spirit of ITU-T G.711 Appendix I, at 8 and 16 kHz |
+
+## What this repository contains
+
+| File | Purpose |
+|---|---|
+| `res_codec_align.c` | the module (copy it into `res/` of the Asterisk source tree) |
+| `tests/align_test.sh` | live test calls against a running Asterisk |
+
+## Features
+
+* **Codec alignment:** when a bridge holds two PJSIP channels with different audio codecs, the leg(s) are
+  re-INVITEd to the best codec both can use; the bridge can then become a native RTP bridge ([details](#what-it-does)).
+* **Speech quality first:** never to a codec worse than the worse of the two in use; ranking by speech quality,
+  configurable with `CODEC_ALIGN_ORDER` ([details](#speech-quality-first)).
+* **Safe re-INVITEs:** only to codecs the device listed in its own SDP; waits for the ACK of an incoming call
+  (RFC 3261); a rejection (488) ends the round at once and the next candidate is tried, at most three rounds.
+* **Translation paths repaired** after the re-INVITE (stale translators, ASTERISK-22366)
+  ([details](#translation-paths-after-the-re-invite)).
+* **Comfort noise while transcoding stays:** a fixed 60 ms jitter buffer on legs with DTX (EVS, AMR, Opus)
+  ([details](#comfort-noise-while-transcoding-evsamropus-dtx)).
+* **Call quality samples:** the RTCP statistics of every PJSIP channel every 2 s in `QOS_RTCP`, for logging at
+  hangup ([details](#call-quality-samples-qos_rtcp)).
+* **Opt-in per endpoint** (`CODEC_ALIGN=yes`), every decision logged as NOTICE.
 
 ## The problem
 
