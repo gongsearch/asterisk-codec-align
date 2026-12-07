@@ -22,6 +22,8 @@
  *   CODEC_ALIGN=any            same, and to every allowed codec, also one the device did not list in its
  *                              own SDP (trunks that accept codec re-INVITEs; an answerer lists only its pick)
  *   CODEC_ALIGN_ORDER=evs,opus,amrwb,g722,...   ranking, best first (default below)
+ *   CODEC_ALIGN_HOOK=FUNC(args)   dialplan function written with "<own codec>,<other codec>" when the module is
+ *                              done with the bridge (see legs_report), e.g. ODBC_CODEC_LIVE(${CALLID})
  *
  * Set by the module on incoming PJSIP calls (2026-12-01), for a permanent list of offered codecs:
  *   SDP_OFFER    audio codecs of the peer's initial INVITE offer, in its order, e.g.
@@ -320,6 +322,39 @@ static void legs_dtx_fill(struct leg *l)
 	}
 }
 
+/*
+ * 2026-12-07: report the outcome. A leg whose channel variable CODEC_ALIGN_HOOK names a dialplan function (e.g.
+ * set in a Dial U() subroutine: Set(CODEC_ALIGN_HOOK=ODBC_CODEC_LIVE(${CALLID}))) gets it written with
+ * "<codec of this leg>,<codec of the other leg>" once the module is done with the bridge (aligned, already equal,
+ * or transcoding stays), so a call list can show the codecs of a running call. The variable is expanded when it
+ * is set; the function is written without a channel: func_odbc would otherwise put the bridged channel into
+ * autoservice from this thread.
+ */
+static void legs_report(struct leg *l)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		const char *v;
+		char hook[256] = "", val[80];
+
+		ast_channel_lock(l[i].chan);
+		if ((v = pbx_builtin_getvar_helper(l[i].chan, "CODEC_ALIGN_HOOK"))) {
+			ast_copy_string(hook, v, sizeof(hook));
+		}
+		ast_channel_unlock(l[i].chan);
+		if (ast_strlen_zero(hook)) {
+			continue;
+		}
+		snprintf(val, sizeof(val), "%s,%s", l[i].codec, l[!i].codec);
+		if (ast_func_write(NULL, hook, val)) {
+			ast_log(LOG_WARNING, "codec_align: %s: CODEC_ALIGN_HOOK %s failed\n", l[i].name, hook);
+		} else {
+			ast_debug(1, "codec_align: %s: %s=%s\n", l[i].name, hook, val);
+		}
+	}
+}
+
 static int invite_pending_task(void *data)
 {
 	struct ast_sip_session *session = data;
@@ -462,6 +497,9 @@ static void *align_thread(void *data)
 			} else if (ok) {
 				ast_debug(1, "codec_align: %s and %s both use %s\n", l[0].name, l[1].name, l[0].codec);
 			}
+			if (ok) {
+				legs_report(l);
+			}
 			for (i = 0; i < 2; i++) {
 				if (l[i].chan) {
 					leg_put(&l[i]);
@@ -478,6 +516,7 @@ static void *align_thread(void *data)
 			ast_log(LOG_NOTICE, "codec_align: %s <-> %s: giving up after %d re-INVITE rounds, transcoding stays\n",
 				l[0].name, l[1].name, CODEC_ALIGN_TRIES);
 			legs_dtx_fill(l);
+			legs_report(l);
 			leg_put(&l[0]);
 			leg_put(&l[1]);
 			break;
@@ -540,6 +579,7 @@ static void *align_thread(void *data)
 				l[0].name, l[0].codec, l[1].name, l[1].codec,
 				rank_of(order_all, l[0].codec) >= rank_of(order_all, l[1].codec) ? l[0].codec : l[1].codec);
 			legs_dtx_fill(l);
+			legs_report(l);
 			leg_put(&l[0]);
 			leg_put(&l[1]);
 			break;

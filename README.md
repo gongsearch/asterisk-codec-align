@@ -57,6 +57,8 @@ Which protection pays off at which loss was measured with ViSQOL: [measured spee
   ([details](#comfort-noise-while-transcoding-evsamropus-dtx)).
 * **Call quality samples:** the RTCP statistics of every PJSIP channel every 2 s in `QOS_RTCP`, for logging at
   hangup ([details](#call-quality-samples-qos_rtcp)).
+* **Result hook:** the final codecs of both legs written to a dialplan function (e.g. func_odbc) as soon as the
+  module is done, to show them while the call runs ([details](#result-hook-codec_align_hook)).
 * **Offered codecs:** the audio codecs of every incoming INVITE / re-INVITE offer, names and order as in the
   peer's SDP (also codecs Asterisk does not know), in `SDP_OFFER` / `SDP_REOFFER` - e.g. to collect what a trunk
   offers and find candidates for `allow=` ([details](#offered-codecs-sdp_offer)).
@@ -174,6 +176,27 @@ already (after the peer's BYE), while channel variables live until the channel i
 	[log-qos]
 	exten => s,1,Set(ODBC_QOS(${UNIQUEID})=${CHANNEL(name)},${QOS_RTCP})
 	 same => n,Return()
+
+### Result hook (CODEC_ALIGN_HOOK)
+
+The final codecs of a call are known only once the module is done with the bridge (a second or so after the answer,
+when a re-INVITE was needed) - too late for the dialplan, which runs at the answer or at the hangup. To show them while
+the call is running (e.g. in a call list), set `CODEC_ALIGN_HOOK` on a leg to a dialplan function. When the module is
+done (the legs aligned, already used the same codec, or transcoding stays) it writes that function with
+`<codec of this leg>,<codec of the other leg>`. The variable is expanded when it is set; the function is called without
+a channel, so it must not need one (func_odbc is fine). Example, on the called leg from a `Dial()` `U()` subroutine:
+
+	[rtp]
+	exten => s,1,Set(CODEC_ALIGN_HOOK=ODBC_CODEC_LIVE(${ARG1}))
+	 same => n,Return()
+
+	; func_odbc.conf
+	[CODEC_LIVE]
+	dsn=asterisk
+	writesql=update call_codec set CODEC_B_LIVE='${SQL_ESC(${VAL1})}', CODEC_A_LIVE='${SQL_ESC(${VAL2})}' where CALLID='${SQL_ESC(${ARG1})}'
+
+The hook runs again after a transfer (new bridge). Bridges with a non-PJSIP leg (e.g. Local channels) are left alone,
+so there is no result for them.
 
 ### Offered codecs (SDP_OFFER)
 
